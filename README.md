@@ -252,6 +252,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `MACBOX_METAL_MAX_TEX_DIM` | `0`, `128`, `256`, `512`, `1024` | preset | Cap max dimension of streamed compressed mipmapped textures (`0` = uncapped). |
+| `MACBOX_METAL_PRESSURE_MIP_CAP` | `0`, `1` | `1` | When `MACBOX_METAL_MAX_TEX_DIM=0` on 16–24 GiB Macs and unified memory enters pressure, dynamically clamp newly streamed compressed textures (`mips > 4`) to 256/512 px to avoid VM swap thrashing. |
 | `MACBOX_METAL_RT_COMPRESS` | `0`, `1` | `1` (preset) | Omit speculative `ShaderWrite` on pure render targets for lossless TBDR compression. |
 | `MACBOX_METAL_WRITABLE_TEX_HEAPS` | `0`, `1` | `0` | `1` allocates render targets and shader-written textures from the shared texture heaps again. By default each gets an allocation of its own: a heap gives a freed texture's range to the next texture, and a write still bound to the freed one then overwrites the new texture. |
 | `MACBOX_METAL_LAZY_CPU_WRAPS` | `0`, `1` | `0` | `1` defers Metal wiring of CPU-only XMem commits until GPU access (can add traversal stutters). |

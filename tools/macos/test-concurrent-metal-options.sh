@@ -122,6 +122,8 @@ if [ "${1:-all}" = all ] || [ "${1:-all}" = metalfx ]; then
 fi
 if [ "${1:-all}" = all ] || [ "${1:-all}" = drawable ]; then
     env -u MACBOX_DRAWABLE_MAX "$tmp/probe" 6 0
+    MACBOX_DRAWABLE_MAX=0 "$tmp/probe" 6 0
+    MACBOX_DRAWABLE_MAX=off "$tmp/probe" 6 0
     MACBOX_DRAWABLE_MAX=1920x1080 "$tmp/probe" 6 1
     MACBOX_DRAWABLE_MAX=" 1920 X 1080 " "$tmp/probe" 6 1
     MACBOX_DRAWABLE_MAX=0x1080 "$tmp/probe" 6 0

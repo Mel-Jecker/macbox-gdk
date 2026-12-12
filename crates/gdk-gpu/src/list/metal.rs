@@ -336,6 +336,18 @@ struct PendingClear {
 // SAFETY: `resource` is only used for pointer identity comparison, never dereferenced.
 unsafe impl Send for PendingClear {}
 
+/// A stored attachment from the most recently closed render pass in the current
+/// segment, eligible for retroactive `MTLStoreActionDontCare` if the very next
+/// non-barrier operation discards or fully clears it.
+struct LastPassStore {
+    pass_word: usize,
+    slot: usize,
+    handle: Handle,
+    level: u16,
+    slice: u16,
+    layers: u32,
+}
+
 /// One list's recording.
 #[derive(Default)]
 pub(crate) struct Recording {
@@ -381,6 +393,19 @@ pub(crate) struct Recording {
     /// Texture handles discarded via `DiscardResource(res, NULL)` whose next render-pass
     /// attachment load can safely use `MTLLoadActionDontCare`.
     discarded: Vec<Handle>,
+    /// Stored attachments of the latest non-merged render pass in this segment,
+    /// retroactively patchable to `MTLStoreActionDontCare` if discarded/cleared
+    /// before any non-barrier command runs.
+    last_pass_stores: Vec<LastPassStore>,
+    /// Stream word index immediately after the latest `K_END_PASS`.
+    last_pass_end_word: usize,
+    /// `PassKey` of the latest closed pass (to avoid patching merge candidates).
+    last_closed_pass_key: Option<PassKey>,
+    /// `(resolve_word, src_handle)` records from consecutive `K_RESOLVE` calls
+    /// before any intervening non-barrier command.
+    last_resolve_srcs: Vec<(usize, Handle)>,
+    /// Stream word index immediately after the latest `K_RESOLVE`.
+    last_resolve_end_word: usize,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
@@ -1047,8 +1072,12 @@ impl Recording {
     }
 
     fn end_pass(&mut self) {
-        if self.pass.take().is_some() {
+        if let Some(key) = self.pass.take() {
             self.current.stream.end_pass();
+            // Before any frame-generation copy, which reads this pass's targets:
+            // their stores must then not be dropped.
+            self.last_pass_end_word = self.current.stream.words().len();
+            self.last_closed_pass_key = Some(key);
             if let Some(mut p) = self.fg_pass.take() {
                 p.draws = std::mem::take(&mut self.fg_draws);
                 p.viewport = self.viewports.first().map(|v| [v[0], v[1], v[2], v[3]]);
@@ -1061,6 +1090,54 @@ impl Recording {
                 }
             }
             self.reset_pass_state();
+        }
+    }
+
+    /// Retroactively patches stored attachments of the immediately preceding
+    /// closed render pass to `MTLStoreActionDontCare` when `handle` is
+    /// discarded (or a specific subresource is fully cleared) with no
+    /// intervening non-barrier GPU commands.
+    fn patch_last_pass_store_dont_care(&mut self, handle: Handle, sub: Option<(u16, u16, u32, u32)>) {
+        if self.pass.is_some() || !self.texback_targets.is_empty() {
+            return;
+        }
+        if !self.last_pass_stores.is_empty()
+            && self.current.stream.only_barriers_since(self.last_pass_end_word)
+        {
+            let mut i = 0;
+            while i < self.last_pass_stores.len() {
+                let s = &self.last_pass_stores[i];
+                let matches = s.handle == handle
+                    && match sub {
+                        None => true,
+                        Some((level, slice, layers, slot_mask)) => {
+                            s.level == level
+                                && s.slice == slice
+                                && s.layers == layers
+                                && ((slot_mask >> s.slot) & 1) != 0
+                        }
+                    };
+                if matches {
+                    let s = self.last_pass_stores.swap_remove(i);
+                    self.current.stream.set_pass_store_dont_care(s.pass_word, s.slot);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if sub.is_none()
+            && !self.last_resolve_srcs.is_empty()
+            && self.current.stream.only_barriers_since(self.last_resolve_end_word)
+        {
+            let mut i = 0;
+            while i < self.last_resolve_srcs.len() {
+                if self.last_resolve_srcs[i].1 == handle {
+                    let (rw, _) = self.last_resolve_srcs.swap_remove(i);
+                    self.current.stream.set_resolve_discard_src(rw);
+                } else {
+                    i += 1;
+                }
+            }
         }
     }
 
@@ -1257,6 +1334,51 @@ impl Recording {
                 || self
                     .depth
                     .is_some_and(|d| crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == handle)))
+    }
+
+    /// Appends every live `MTLTextureTypeTextureBuffer` view overlapping any
+    /// buffer `(va, _, len)` in `res` (keeping the `Arc<TypedView>`s alive in
+    /// `self.current.keep_shadows` until GPU completion). Returns `true` when
+    /// at least one overlapping view was found and all fit within
+    /// `Stream::MAX_BARRIER_RESOURCES`, allowing `memoryBarrierWithResources`
+    /// instead of a global `MTLBarrierScopeTextures` stall.
+    fn try_append_live_typed_views(
+        &mut self,
+        res: &mut Vec<(Handle, Option<(u64, u64, u64)>)>,
+    ) -> bool {
+        if res.is_empty() || res.len() >= Stream::MAX_BARRIER_RESOURCES {
+            return false;
+        }
+        let mut typed_views = Vec::new();
+        let cap = Stream::MAX_BARRIER_RESOURCES;
+        for &(_, fix) in res.iter() {
+            let Some((va, _, len)) = fix else {
+                continue;
+            };
+            if !crate::descriptor::metal::live_typed_views_overlapping(va, len, &mut typed_views, cap) {
+                return false;
+            }
+        }
+        if typed_views.is_empty() {
+            return false;
+        }
+        let orig_len = res.len();
+        for tv in typed_views {
+            let vh = tv.view_handle();
+            if vh == 0 {
+                res.truncate(orig_len);
+                return false;
+            }
+            if !res.iter().any(|&(h, _)| h == vh) {
+                if res.len() >= Stream::MAX_BARRIER_RESOURCES {
+                    res.truncate(orig_len);
+                    return false;
+                }
+                res.push((vh, None));
+            }
+            self.current.keep_shadows.push(tv);
+        }
+        true
     }
 
     fn emit_barrier_with_res(&mut self, flags: u64, res: &[(Handle, Option<(u64, u64, u64)>)]) {
@@ -1742,8 +1864,20 @@ impl Recording {
                 flags |= crate::metal::Stream::BARRIER_SCOPE_TEX_ONLY_BIT
                     | crate::metal::Stream::BARRIER_NO_INDIRECT_BIT;
             }
-            if !self.wave.pending_barrier_global && !emit_typed && !self.wave.pending_barrier_res.is_empty() {
-                let res = std::mem::take(&mut self.wave.pending_barrier_res);
+            let mut pending_narrow = None;
+            if !self.wave.pending_barrier_global && !self.wave.pending_barrier_res.is_empty() {
+                let mut res = std::mem::take(&mut self.wave.pending_barrier_res);
+                if !emit_typed {
+                    pending_narrow = Some(res);
+                } else if !self.wave.deferred_barrier_typed && self.try_append_live_typed_views(&mut res) {
+                    flags &= !(crate::metal::Stream::BARRIER_TYPED_TEX_BIT
+                        | crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT);
+                    pending_narrow = Some(res);
+                } else {
+                    self.wave.pending_barrier_res = res;
+                }
+            }
+            if let Some(res) = pending_narrow {
                 self.emit_barrier_with_res(flags, &res);
                 // Remove synchronized handles from the active wave so later
                 // dispatches do not repeatedly re-barrier the same writes.
@@ -1771,10 +1905,11 @@ impl Recording {
                 // Even for NULL-resource UAV barriers, if every write in `emit_scope`
                 // has a concrete tracked Metal handle (<= 8 total), synchronize only
                 // those exact resources instead of draining the entire GPU.
-                // Skip handle-narrowing when `emit_typed` is set: `memoryBarrierWithResources`
-                // on an `MTLBuffer` cannot flush/invalidate `MTLTextureTypeTextureBuffer` views.
+                // When `emit_typed` is set, also include every overlapping live
+                // `MTLTextureTypeTextureBuffer` view handle (falling back to global
+                // scope if views overflow or have unknown ranges).
                 let mut wave_res: Vec<(Handle, Option<(u64, u64, u64)>)> = Vec::new();
-                let mut exact = !emit_typed;
+                let mut exact = true;
                 if emit_scope & 1 != 0 {
                     if !self.wave.unk_buf_w && !self.wave.buf_write_handles_overflow && !self.wave.buf_write_handles.is_empty() {
                         wave_res.extend(
@@ -1806,7 +1941,15 @@ impl Recording {
                         exact = false;
                     }
                 }
-                if exact && !wave_res.is_empty() && wave_res.len() <= 8 {
+                if exact && emit_typed {
+                    if self.try_append_live_typed_views(&mut wave_res) {
+                        flags &= !(crate::metal::Stream::BARRIER_TYPED_TEX_BIT
+                            | crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT);
+                    } else {
+                        exact = false;
+                    }
+                }
+                if exact && !wave_res.is_empty() && wave_res.len() <= Stream::MAX_BARRIER_RESOURCES {
                     self.emit_barrier_with_res(flags, &wave_res);
                 } else {
                     self.current.stream.barrier_scoped(flags);
@@ -1834,6 +1977,9 @@ impl Recording {
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
         self.flush_pending_clears();
         self.discarded.clear();
+        self.last_pass_stores.clear();
+        self.last_closed_pass_key = None;
+        self.last_resolve_srcs.clear();
         self.end_pass();
         self.flush_compute_wave();
         if !self.texback_targets.is_empty() {
@@ -2417,8 +2563,9 @@ impl Recording {
             }
         }
         let mut colors = [(Attachment::default(), [0.0; 4]); 8];
-        for (dst, entry) in colors[..color_count].iter_mut().zip(color_meta) {
-            let (a, clear_color) = match entry {
+        let mut color_base_handles: [(Handle, u16); 8] = [(0, 0); 8];
+        for ((dst, base), entry) in colors[..color_count].iter_mut().zip(&mut color_base_handles).zip(color_meta) {
+            let (a, clear_color, base_h, base_sl) = match entry {
                 Some((mut a, t, slice_count, view_format)) => {
                     let orig_tex = a.texture;
                     let orig_slice = a.slice;
@@ -2448,15 +2595,18 @@ impl Recording {
                         a.slice = 0;
                     }
                     self.current.keep.push(t);
-                    (a, cval)
+                    (a, cval, orig_tex, orig_slice)
                 }
-                None => (Attachment::default(), [0.0; 4]),
+                None => (Attachment::default(), [0.0; 4], 0, 0),
             };
             *dst = (a, clear_color);
+            *base = (base_h, base_sl);
         }
+        let mut depth_base: Option<(Handle, u16)> = None;
         let depth = depth.take().map(|(mut a, t, view_format, stencil)| {
             let orig_tex = a.texture;
             let orig_slice = a.slice;
+            depth_base = Some((orig_tex, orig_slice));
             let mut d_load = 0u8;
             let mut s_load = 0u8;
             let mut dval = 1.0f32;
@@ -2501,6 +2651,8 @@ impl Recording {
             let s = Attachment { load: s_load, ..a };
             (d, dval, stencil.then_some((s, sval)))
         });
+        let merge_candidate = self.last_closed_pass_key.as_ref() == Some(&key)
+            && self.current.stream.only_barriers_since(self.last_pass_end_word);
         // Flush any remaining unmatched pending clears before starting this pass.
         self.flush_pending_clears();
         let colors = &colors[..color_count];
@@ -2520,7 +2672,9 @@ impl Recording {
         {
             self.current.stream.fg_preui(u.texture, u.size, u.flags);
         }
-        self.current.stream.pass(
+        self.last_pass_stores.clear();
+        self.last_resolve_srcs.clear();
+        let pass_word = self.current.stream.pass(
             colors,
             depth.as_ref().map(|&(d, dval, _)| (d, dval)),
             depth.as_ref().and_then(|&(_, _, s)| s),
@@ -2528,6 +2682,48 @@ impl Recording {
             1,
             layers,
         );
+        if !merge_candidate && self.texback_targets.is_empty() {
+            for (slot, ((a, _), &(base_h, base_sl))) in
+                colors.iter().take(8).zip(color_base_handles.iter()).enumerate()
+            {
+                if base_h != 0 && a.texture != 0 && a.store == 0 {
+                    self.last_pass_stores.push(LastPassStore {
+                        pass_word,
+                        slot,
+                        handle: base_h,
+                        level: a.level,
+                        slice: base_sl,
+                        layers,
+                    });
+                }
+            }
+            if let (Some((d, _, st)), Some((base_h, base_sl))) = (depth.as_ref(), depth_base) {
+                if base_h != 0 && d.texture != 0 && d.store == 0 {
+                    self.last_pass_stores.push(LastPassStore {
+                        pass_word,
+                        slot: 8,
+                        handle: base_h,
+                        level: d.level,
+                        slice: base_sl,
+                        layers,
+                    });
+                }
+                if let Some((s, _)) = st
+                    && base_h != 0
+                    && s.texture != 0
+                    && s.store == 0
+                {
+                    self.last_pass_stores.push(LastPassStore {
+                        pass_word,
+                        slot: 9,
+                        handle: base_h,
+                        level: s.level,
+                        slice: base_sl,
+                        layers,
+                    });
+                }
+            }
+        }
         self.pass = Some(key);
         self.reset_pass_state();
         if fg_on {
@@ -2907,6 +3103,7 @@ pub(crate) fn discard_resource(this: This, resource: This) {
     }
     with_state(this, |r| {
         if !r.open_pass_uses_handle(t.handle) {
+            r.patch_last_pass_store_dont_care(t.handle, None);
             r.pending_clears.retain(|c| c.tex.handle != t.handle && c.resource != resource);
             if !r.discarded.contains(&t.handle) {
                 r.discarded.push(t.handle);
@@ -3937,7 +4134,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             }
         }
         if need_barrier {
-            let any_typed_buf = !global_barrier
+            let mut any_typed_buf = !global_barrier
                 && all_buffers
                 && touched.iter().any(|&res| {
                     crate::resource::buffer_bytes(res)
@@ -3962,7 +4159,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 flags |= crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT;
             }
             let mut res_handles: Vec<(Handle, Option<(u64, u64, u64)>)> = Vec::new();
-            if !global_barrier && !any_typed_buf && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
+            if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
                 let mut ok = true;
                 let mut push_handle = |h: Handle, fix: Option<(u64, u64, u64)>| -> bool {
                     if h == 0 {
@@ -4025,6 +4222,14 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 }
                 if !ok {
                     res_handles.clear();
+                } else if any_typed_buf {
+                    if !res_handles.is_empty() && r.try_append_live_typed_views(&mut res_handles) {
+                        any_typed_buf = false;
+                        flags &= !(crate::metal::Stream::BARRIER_TYPED_TEX_BIT
+                            | crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT);
+                    } else {
+                        res_handles.clear();
+                    }
                 }
             }
             if r.wave_plan && r.wave.active && !hard_global && syncs.is_empty() && r.pass.is_none() {
@@ -4338,7 +4543,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
             }
         }
         if need_barrier {
-            let any_typed_buf = !global_barrier
+            let mut any_typed_buf = !global_barrier
                 && all_buffers
                 && touched.iter().any(|&res| {
                     crate::resource::buffer_bytes(res)
@@ -4363,7 +4568,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 flags |= crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT;
             }
             let mut res_handles: Vec<(Handle, Option<(u64, u64, u64)>)> = Vec::new();
-            if !global_barrier && !any_typed_buf && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
+            if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
                 let mut ok = true;
                 let mut push_handle = |h: Handle, fix: Option<(u64, u64, u64)>| -> bool {
                     if h == 0 {
@@ -4426,6 +4631,14 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 }
                 if !ok {
                     res_handles.clear();
+                } else if any_typed_buf {
+                    if !res_handles.is_empty() && r.try_append_live_typed_views(&mut res_handles) {
+                        any_typed_buf = false;
+                        flags &= !(crate::metal::Stream::BARRIER_TYPED_TEX_BIT
+                            | crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT);
+                    } else {
+                        res_handles.clear();
+                    }
                 }
             }
             if r.wave_plan && r.wave.active && !global_barrier && syncs.is_empty() && r.pass.is_none() {
@@ -4567,6 +4780,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
             if r.open_pass_uses_handle(t.handle) {
                 r.end_pass();
             }
+            r.patch_last_pass_store_dont_care(t.handle, Some((a.level, a.slice, slice_count, 0xff)));
             // Drop identical superseded clears; flush any different overlapping clears
             // on the same texture handle so newer slice clears cannot be inverted.
             let exact = |c: &PendingClear| {
@@ -4619,6 +4833,11 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
             }
             if r.open_pass_uses_handle(t.handle) {
                 r.end_pass();
+            }
+            let dsv_mask = (if flags & 1 != 0 { 1u32 << 8 } else { 0 })
+                | (if flags & 2 != 0 { 1u32 << 9 } else { 0 });
+            if dsv_mask != 0 {
+                r.patch_last_pass_store_dont_care(t.handle, Some((a.level, a.slice, slice_count, dsv_mask)));
             }
             r.use_depth_twin(&t, crate::metal::texture::DEPTH, true);
             if crate::snap::trace_shadow_on() && crate::snap::is_traced_shadow(&t) {
@@ -5509,10 +5728,22 @@ impl Recording {
         to.gpu_wrote();
         self.undiscard(to.handle);
         self.note_texback(dst);
+        let keep_prev_resolves = !self.last_resolve_srcs.is_empty()
+            && self.current.stream.only_barriers_since(self.last_resolve_end_word);
         let s = &mut self.current.stream;
         s.barrier();
-        s.resolve(from.handle, src_level, src_slice, to.handle, dst_level, dst_slice, mtl_fmt, is_depth);
+        let resolve_word = s.resolve(from.handle, src_level, src_slice, to.handle, dst_level, dst_slice, mtl_fmt, is_depth);
         s.barrier();
+        let resolve_end = s.words().len();
+        self.last_pass_stores.clear();
+        self.last_closed_pass_key = None;
+        if self.texback_targets.is_empty() {
+            if !keep_prev_resolves {
+                self.last_resolve_srcs.clear();
+            }
+            self.last_resolve_srcs.push((resolve_word, from.handle));
+            self.last_resolve_end_word = resolve_end;
+        }
         self.current.keep.push(from);
         self.current.keep.push(to);
         true

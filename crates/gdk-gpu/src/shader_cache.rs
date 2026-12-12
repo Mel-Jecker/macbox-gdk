@@ -145,22 +145,21 @@ fn key(translator: &str, encoding: &[u8], limit: u32, wave32: bool) -> [u8; 32] 
     *h.finalize().as_bytes()
 }
 
-/// Whether translations put 64-bit image atomics under locks: under Wine
+/// Whether translations put 64-bit image atomics under locks: under Wine,
 /// with D3DMetal (which claims the atomics and leaves texels untouched) and
-/// on Apple7/8 Metal GPUs that lack native `RG32_UINT`/`RG32_SINT` texture
-/// atomics. On Apple9+ (M3/M4/M5) native Metal (`gpu_family >= 1009`),
-/// hardware 64-bit `RG32` texture atomics are used directly unless
-/// `MACBOX_ATOMIC_LOCKS=1` overrides.
-fn atomic_locks_for(
-    var: Option<&str>,
-    under_wine: bool,
-    metal_on: bool,
-    rg32_atomic: bool,
-) -> bool {
+/// with native Metal. Apple9+ (`gpu_family >= 1009`) has hardware 64-bit
+/// `RG32` texture atomics, but the converter builds only `umax`/`umin` on
+/// them and refuses `smin`/`smax`/`add`/`and`/`or`/`xor`/`cmpswap`, so a
+/// program with one of those would never run; and a lock does not exclude
+/// a native atomic on the same texel, so one program cannot take the native
+/// path while another locks. `MACBOX_ATOMIC_LOCKS=0` opts in to the native
+/// atomics (only for titles whose 64-bit image atomics are all umax/umin),
+/// `1` forces the locks.
+fn atomic_locks_for(var: Option<&str>, under_wine: bool, _metal_on: bool, _rg32_atomic: bool) -> bool {
     match var {
         Some("0") => false,
         Some("1") => true,
-        _ => under_wine && !(metal_on && rg32_atomic),
+        _ => under_wine,
     }
 }
 
@@ -171,8 +170,12 @@ fn atomic_locks() -> bool {
         let metal_on = crate::metal::on();
         let rg32_atomic = metal_on && crate::metal::supports_rg32_shader_atomic();
         let locks = atomic_locks_for(var.as_deref(), under_wine(), metal_on, rg32_atomic);
-        if metal_on && rg32_atomic && !locks {
-            tracing::info!("Apple9+ native Metal: using hardware 64-bit RG32 texture atomics (atomic_locks=false)");
+        if metal_on && !locks {
+            tracing::info!(
+                rg32_atomic,
+                "MACBOX_ATOMIC_LOCKS=0: 64-bit image atomics use Metal's RG32 texture atomics; \
+                 programs with 64-bit atomics other than umax/umin will not build"
+            );
         }
         locks
     })
@@ -1964,9 +1967,11 @@ mod tests {
     }
 
     #[test]
-    fn atomic_locks_uses_native_rg32_on_apple9_metal() {
-        // Apple9+ native Metal uses hardware 64-bit RG32 texture atomics by default.
-        assert!(!atomic_locks_for(None, true, true, true));
+    fn atomic_locks_stay_on_for_apple9_metal_unless_turned_off() {
+        // Apple9+ native Metal keeps the locks: the converter builds only
+        // 64-bit umax/umin on RG32 textures and refuses the other ops
+        // (`metal::tests::r32g32_uint_image_atomics_match_64bit_ops`).
+        assert!(atomic_locks_for(None, true, true, true));
         // Apple7/8 native Metal lacks RG32 ShaderAtomic and keeps software locks.
         assert!(atomic_locks_for(None, true, true, false));
         // D3DMetal under Wine keeps software locks.

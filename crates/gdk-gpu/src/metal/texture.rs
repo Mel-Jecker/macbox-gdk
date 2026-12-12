@@ -2433,8 +2433,28 @@ fn max_tex_dim() -> u64 {
     })
 }
 
-fn cap_mip_for_dims(width: u64, height: u64, mips: u32, compressed: bool) -> u32 {
-    let cap = max_tex_dim();
+/// Dynamic pressure fallback (`MACBOX_METAL_PRESSURE_MIP_CAP`, default on):
+/// when `MACBOX_METAL_MAX_TEX_DIM=0` is set on a 16–24 GiB unified-memory Mac
+/// (`working_set <= 20 GiB`) and Metal residency enters pressure, clamp newly
+/// streamed/promoted compressed textures (`mips > 4`) to 256/512 px so the
+/// host does not fall off the macOS VM swap cliff.
+fn pressure_mip_cap_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("MACBOX_METAL_PRESSURE_MIP_CAP").is_ok_and(|v| v.trim() == "0"))
+}
+
+fn effective_max_tex_dim(explicit_cap: u64, working_set: u64, pressure: bool, pressure_cap: bool) -> u64 {
+    if explicit_cap > 0 {
+        return explicit_cap;
+    }
+    if pressure && pressure_cap && working_set > 0 && working_set <= (20 << 30) {
+        if working_set <= (14 << 30) { 256 } else { 512 }
+    } else {
+        0
+    }
+}
+
+fn cap_mip_for_dims_with(width: u64, height: u64, mips: u32, compressed: bool, cap: u64) -> u32 {
     // Leave low-mip UI / loading-screen art (mips <= 4) crisp while capping
     // full mipmapped streamed world textures.
     if cap == 0 || !compressed || mips <= 4 {
@@ -2449,6 +2469,16 @@ fn cap_mip_for_dims(width: u64, height: u64, mips: u32, compressed: bool) -> u32
         mip += 1;
     }
     mip
+}
+
+fn cap_mip_for_dims(width: u64, height: u64, mips: u32, compressed: bool) -> u32 {
+    let cap = effective_max_tex_dim(
+        max_tex_dim(),
+        super::working_set(),
+        under_memory_pressure(),
+        pressure_mip_cap_enabled(),
+    );
+    cap_mip_for_dims_with(width, height, mips, compressed, cap)
 }
 
 fn needs_mip_promotion(t: &MetalTexture, req_min_mip: u32) -> bool {
@@ -6816,5 +6846,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pressure_mip_cap_clamps_constrained_hosts() {
+        // Explicit cap always wins.
+        assert_eq!(effective_max_tex_dim(128, 16 << 30, true, true), 128);
+        // Without pressure or with pressure cap disabled, uncapped stays 0.
+        assert_eq!(effective_max_tex_dim(0, 16 << 30, false, true), 0);
+        assert_eq!(effective_max_tex_dim(0, 16 << 30, true, false), 0);
+        // High-RAM hosts (>20 GiB GPU working set) stay uncapped under pressure.
+        assert_eq!(effective_max_tex_dim(0, 24 << 30, true, true), 0);
+        // Constrained hosts clamp newly streamed textures under pressure.
+        assert_eq!(effective_max_tex_dim(0, 12 << 30, true, true), 256);
+        assert_eq!(effective_max_tex_dim(0, 16 << 30, true, true), 512);
+        // Mip selection drops top mips only for compressed mipmapped textures (mips > 4).
+        assert_eq!(cap_mip_for_dims_with(2048, 2048, 12, true, 512), 2);
+        assert_eq!(cap_mip_for_dims_with(2048, 2048, 12, true, 256), 3);
+        assert_eq!(cap_mip_for_dims_with(2048, 2048, 4, true, 256), 0);
+        assert_eq!(cap_mip_for_dims_with(2048, 2048, 12, false, 256), 0);
     }
 }

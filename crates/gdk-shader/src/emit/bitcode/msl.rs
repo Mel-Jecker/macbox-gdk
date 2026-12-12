@@ -183,6 +183,53 @@ fn msl_nobounds() -> bool {
     })
 }
 
+fn msl_half_alu() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        msl_nobounds()
+            || std::env::var("MACBOX_MSL_HALF_ALU")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+    })
+}
+
+/// Returns `Some(f16_bits)` iff `f32::from_bits(bits)` is representable
+/// bit-for-bit as an IEEE 754 binary16 `half` (normal, subnormal, ±0, ±Inf;
+/// excludes NaNs so signaling/payload bits are never altered).
+fn f32_exact_half(bits: u32) -> Option<u16> {
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return (frac == 0).then_some(sign | 0x7c00);
+    }
+    if exp == 0 {
+        return (frac == 0).then_some(sign);
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return None;
+    }
+    if unbiased >= -14 {
+        if (frac & 0x1fff) != 0 {
+            return None;
+        }
+        let h_exp = ((unbiased + 15) as u16) << 10;
+        let h_frac = (frac >> 13) as u16;
+        return Some(sign | h_exp | h_frac);
+    }
+    if unbiased >= -24 {
+        let shift = (-1 - unbiased) as u32;
+        let full = (1u32 << 23) | frac;
+        let mask = (1u32 << shift) - 1;
+        if (full & mask) != 0 {
+            return None;
+        }
+        return Some(sign | ((full >> shift) as u16));
+    }
+    None
+}
+
 fn msl_max_insts() -> usize {
     static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
@@ -235,10 +282,16 @@ struct Emitter<'a> {
     buf_ptr_cache: HashMap<u32, (String, String, bool)>,
     /// Tracked GEP pointers: `Inst(id) -> (global_idx, index_v)`.
     geps: HashMap<u32, (u32, V)>,
-    /// Tracked `dx.op.allocateRayQuery` handles: `Inst(id) -> compile-time raw_flags`.
-    ray_queries: HashMap<u32, u32>,
-    /// True if the kernel uses `raytracing::intersection_query`.
+    /// Tracked `dx.op.allocateRayQuery` handles: `Inst(id) -> (static_flags, stateless_intersector)`.
+    ray_queries: HashMap<u32, (u32, bool)>,
+    /// `MslTy::F32` instructions kept in native 16-bit Metal `half` registers
+    /// (halving Dynamic Caching register pressure on Apple Silicon while staying
+    /// bit-exact; widened to `float(v{id})` automatically for 32-bit consumers).
+    half_vals: HashSet<u32>,
+    /// True if the kernel uses `raytracing::intersection_query` or `intersector`.
     need_raytracing: bool,
+    /// True if at least one `RayQuery` uses stateless `raytracing::intersector`.
+    need_rt_intersector: bool,
     /// Which system values are used (so we only declare needed kernel parameters).
     need_tid: bool,
     need_gid: bool,
@@ -300,7 +353,9 @@ impl<'a> Emitter<'a> {
             buf_ptr_cache: HashMap::new(),
             geps: HashMap::new(),
             ray_queries: HashMap::new(),
+            half_vals: HashSet::new(),
             need_raytracing: false,
+            need_rt_intersector: false,
             need_tid: false,
             need_gid: false,
             need_ltid: false,
@@ -515,7 +570,7 @@ impl<'a> Emitter<'a> {
                                     .get(1)
                                     .and_then(|&v| self.const_u32(v))
                                     .ok_or("rq_flags_non_const")?;
-                                self.ray_queries.insert(id, raw_flags);
+                                self.ray_queries.insert(id, (raw_flags, false));
                                 self.need_raytracing = true;
                             }
                             _ => {
@@ -539,7 +594,241 @@ impl<'a> Emitter<'a> {
                 self.hoisted.insert(iid);
             }
         }
+        // Promote opaque single-shot RayQuery handles to stateless `raytracing::intersector`
+        // (avoids persistent `intersection_query` traversal state in M4 Dynamic Caching registers).
+        if !self.ray_queries.is_empty() {
+            struct RqScan {
+                all_opaque: bool,
+                has_candidate_or_abort: bool,
+                has_proceed: bool,
+                traces: u32,
+                read_before_proceed: bool,
+            }
+            let mut scans: HashMap<u32, RqScan> = self
+                .ray_queries
+                .keys()
+                .map(|&id| {
+                    (
+                        id,
+                        RqScan {
+                            all_opaque: true,
+                            has_candidate_or_abort: false,
+                            has_proceed: false,
+                            traces: 0,
+                            read_before_proceed: false,
+                        },
+                    )
+                })
+                .collect();
+            for &b in &self.rpo {
+                let mut traced_not_proceeded: HashSet<u32> = HashSet::new();
+                for &id in &self.m.blocks[b].body {
+                    let Op::Call(_, ref args) = self.m.insts[id as usize].op else {
+                        continue;
+                    };
+                    let Some(opcode) = args.first().and_then(|&v| self.const_u32(v)) else {
+                        continue;
+                    };
+                    let Some(V::Inst(rq_id)) = args.get(1).copied() else {
+                        continue;
+                    };
+                    let Some(scan) = scans.get_mut(&rq_id) else {
+                        continue;
+                    };
+                    let static_flags = self.ray_queries[&rq_id].0;
+                    match opcode {
+                        179 => {
+                            scan.traces += 1;
+                            traced_not_proceeded.insert(rq_id);
+                            let eff_opaque = match args.get(3).and_then(|&v| self.const_u32(v)) {
+                                Some(dyn_f) => {
+                                    let f = static_flags | dyn_f;
+                                    (f & 0x1) != 0 && (f & 0x2) == 0
+                                }
+                                None => (static_flags & 0x1) != 0 && (static_flags & 0x2) == 0,
+                            };
+                            if !eff_opaque {
+                                scan.all_opaque = false;
+                            }
+                        }
+                        180 => {
+                            scan.has_proceed = true;
+                            traced_not_proceeded.remove(&rq_id);
+                        }
+                        181 | 182 | 185 | 191 | 193 | 199 | 201..=204 | 214 => {
+                            scan.has_candidate_or_abort = true;
+                        }
+                        184 | 192 | 194 | 200 | 207..=210 | 215 => {
+                            if traced_not_proceeded.contains(&rq_id) {
+                                scan.read_before_proceed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (rq_id, scan) in scans {
+                let stateless = scan.all_opaque
+                    && !scan.has_candidate_or_abort
+                    && scan.has_proceed
+                    && scan.traces > 0
+                    && !scan.read_before_proceed;
+                if stateless {
+                    if let Some(entry) = self.ray_queries.get_mut(&rq_id) {
+                        entry.1 = true;
+                    }
+                    self.need_rt_intersector = true;
+                }
+            }
+        }
+        // Narrow f16-sourced SSA chains to native 16-bit Metal `half` registers.
+        // Default mode only narrows bit-exact ops (`legacyF16ToF32`, `fabs`,
+        // `saturate`, `fmin`, `fmax`, `select`, `phi`); `msl_half_alu()` also
+        // narrows `add`/`sub`/`mul`/`fmad` chains whose consumers are f16-only.
+        self.analyze_half_vals();
         Ok(())
+    }
+
+    fn is_half_v_with(&self, v: V, set: &HashSet<u32>) -> bool {
+        match v {
+            V::Inst(id) => set.contains(&id),
+            V::Const(cid) => match self.m.consts[cid as usize].1 {
+                Const::Float(bits) => f32_exact_half(bits).is_some(),
+                Const::Undef => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn is_half_val(&self, v: V) -> bool {
+        self.is_half_v_with(v, &self.half_vals)
+    }
+
+    fn analyze_half_vals(&mut self) {
+        let mut set: HashSet<u32> = HashSet::new();
+        for &b in &self.rpo {
+            for &id in &self.m.blocks[b].body {
+                let inst = &self.m.insts[id as usize];
+                if self.classify_ty(inst.ty) != MslTy::F32 {
+                    continue;
+                }
+                if let Op::Call(_, ref args) = inst.op
+                    && args.first().and_then(|&v| self.const_u32(v)) == Some(131)
+                {
+                    set.insert(id);
+                }
+            }
+        }
+        if set.is_empty() {
+            return;
+        }
+        let allow_alu = msl_half_alu();
+        let mut non_half_consumers: HashSet<u32> = HashSet::new();
+        if allow_alu {
+            for &b in &self.rpo {
+                let blk = &self.m.blocks[b];
+                for &id in &blk.body {
+                    let inst = &self.m.insts[id as usize];
+                    let half_ok_user = match &inst.op {
+                        Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, _, _) => self.classify_ty(inst.ty) == MslTy::F32,
+                        Op::Select(_, _, _) => self.classify_ty(inst.ty) == MslTy::F32,
+                        Op::Call(_, args) => matches!(
+                            args.first().and_then(|&v| self.const_u32(v)),
+                            Some(6 | 7 | 35 | 36 | 46 | 47 | 130)
+                        ),
+                        _ => false,
+                    };
+                    if !half_ok_user {
+                        let mark = |v: V, bad: &mut HashSet<u32>| {
+                            if let V::Inst(uid) = v {
+                                bad.insert(uid);
+                            }
+                        };
+                        match &inst.op {
+                            Op::Bin(_, a, c) | Op::Cmp(_, a, c) | Op::Store(a, c) | Op::AtomicRmw(_, a, c) => {
+                                mark(*a, &mut non_half_consumers);
+                                mark(*c, &mut non_half_consumers);
+                            }
+                            Op::Cast(_, a) | Op::Extract(a, _) | Op::Load(a) => mark(*a, &mut non_half_consumers),
+                            Op::Select(c, t, f) | Op::CmpXchg(c, t, f) => {
+                                mark(*c, &mut non_half_consumers);
+                                mark(*t, &mut non_half_consumers);
+                                mark(*f, &mut non_half_consumers);
+                            }
+                            Op::Gep(_, base, idxs) => {
+                                mark(*base, &mut non_half_consumers);
+                                for &x in idxs {
+                                    mark(x, &mut non_half_consumers);
+                                }
+                            }
+                            Op::Call(_, args) => {
+                                for &a in args.iter().skip(1) {
+                                    mark(a, &mut non_half_consumers);
+                                }
+                            }
+                            Op::Phi(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        for _ in 0..8 {
+            let mut changed = false;
+            for &b in &self.rpo {
+                let blk = &self.m.blocks[b];
+                for &id in &blk.phis {
+                    if set.contains(&id) || self.classify_ty(self.m.insts[id as usize].ty) != MslTy::F32 {
+                        continue;
+                    }
+                    if let Op::Phi(ref entries) = self.m.insts[id as usize].op
+                        && !entries.is_empty()
+                        && entries.iter().all(|&(v, _)| v == V::Inst(id) || self.is_half_v_with(v, &set))
+                        && entries.iter().any(|&(v, _)| matches!(v, V::Inst(oid) if oid != id && set.contains(&oid)))
+                    {
+                        set.insert(id);
+                        changed = true;
+                    }
+                }
+                for &id in &blk.body {
+                    if set.contains(&id) {
+                        continue;
+                    }
+                    let inst = &self.m.insts[id as usize];
+                    if self.classify_ty(inst.ty) != MslTy::F32 {
+                        continue;
+                    }
+                    let promote = match &inst.op {
+                        Op::Select(_, t, f) => self.is_half_v_with(*t, &set) && self.is_half_v_with(*f, &set),
+                        Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, c) if allow_alu && !non_half_consumers.contains(&id) => {
+                            self.is_half_v_with(*a, &set) && self.is_half_v_with(*c, &set)
+                        }
+                        Op::Call(_, args) => match args.first().and_then(|&v| self.const_u32(v)) {
+                            Some(6 | 7) => args.get(1).is_some_and(|&a| self.is_half_v_with(a, &set)),
+                            Some(35 | 36) => {
+                                args.get(1).is_some_and(|&a| self.is_half_v_with(a, &set))
+                                    && args.get(2).is_some_and(|&c| self.is_half_v_with(c, &set))
+                            }
+                            Some(46 | 47) if allow_alu && !non_half_consumers.contains(&id) => {
+                                args.get(1).is_some_and(|&a| self.is_half_v_with(a, &set))
+                                    && args.get(2).is_some_and(|&c| self.is_half_v_with(c, &set))
+                                    && args.get(3).is_some_and(|&d| self.is_half_v_with(d, &set))
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if promote {
+                        set.insert(id);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.half_vals = set;
     }
 
     fn note_use_in(&mut self, v: V, use_block: usize) {
@@ -1147,6 +1436,7 @@ static inline uint msl_f32_to_f16(float x) {\n\
     return sign | (mant >> shift);\n\
 }\n\
 static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x & 0xffffu))); }\n\
+static inline uint msl_half_to_u16(half h) { uint u = uint(as_type<ushort>(h)); return isnan(h) ? ((u & 0x8000u) | 0x7e00u) : u; }\n\
 \n",
         );
         if self.need_raytracing {
@@ -1170,9 +1460,27 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
     return (hdr != nullptr && hdr->contrib_addr != 0ull)\n\
         ? reinterpret_cast<const device uint *>(hdr->contrib_addr)[inst_idx]\n\
         : 0u;\n\
-}\n\
-\n",
+}\n",
             );
+            if self.need_rt_intersector {
+                self.out.push_str(
+                    "static inline intersector<triangle_data, instancing>::result_type msl_ray_intersect(\n\
+    const device MslAsHeader *hdr,\n\
+    ray r,\n\
+    uint mask,\n\
+    uint flags\n\
+) {\n\
+    intersector<triangle_data, instancing> isect;\n\
+    isect.force_opacity(forced_opacity::opaque);\n\
+    if (flags & 0x4u) isect.accept_any_intersection(true);\n\
+    if (flags & 0x10u) isect.set_triangle_cull_mode(triangle_cull_mode::back);\n\
+    else if (flags & 0x20u) isect.set_triangle_cull_mode(triangle_cull_mode::front);\n\
+    if (flags & 0x200u) isect.assume_geometry_type(geometry_type::triangle);\n\
+    return isect.intersect(r, hdr->as, mask);\n\
+}\n",
+                );
+            }
+            self.out.push('\n');
         }
         Ok(())
     }
@@ -1260,7 +1568,12 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
         let mut ids: Vec<u32> = self.ray_queries.keys().copied().collect();
         ids.sort_unstable();
         for id in ids {
-            let _ = writeln!(self.out, "    intersection_query<triangle_data, instancing> _rq{id};");
+            let stateless = self.ray_queries[&id].1;
+            if stateless {
+                let _ = writeln!(self.out, "    intersector<triangle_data, instancing>::result_type _rqr{id};");
+            } else {
+                let _ = writeln!(self.out, "    intersection_query<triangle_data, instancing> _rq{id};");
+            }
             let _ = writeln!(self.out, "    const device MslAsHeader *_rqh{id} = nullptr;");
         }
     }
@@ -1270,6 +1583,10 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
         ids.sort_unstable();
         for id in ids {
             if self.ray_queries.contains_key(&id) {
+                continue;
+            }
+            if self.half_vals.contains(&id) {
+                let _ = writeln!(self.out, "    half v{id} = 0.0h;");
                 continue;
             }
             let mty = self.classify_ty(self.m.insts[id as usize].ty);
@@ -1284,7 +1601,13 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
 
     fn val_expr(&self, v: V) -> Result<String, &'static str> {
         match v {
-            V::Inst(id) => Ok(format!("v{id}")),
+            V::Inst(id) => {
+                if self.half_vals.contains(&id) {
+                    Ok(format!("float(v{id})"))
+                } else {
+                    Ok(format!("v{id}"))
+                }
+            }
             V::Const(cid) => {
                 let (ty, c) = &self.m.consts[cid as usize];
                 let mty = self.classify_ty(*ty);
@@ -1327,9 +1650,26 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
         t
     }
 
+    fn half_expr(&self, v: V) -> Result<String, &'static str> {
+        match v {
+            V::Inst(id) if self.half_vals.contains(&id) => Ok(format!("v{id}")),
+            V::Const(cid) => match self.m.consts[cid as usize].1 {
+                Const::Float(bits) => {
+                    let h = f32_exact_half(bits).ok_or("half_const_inexact")?;
+                    Ok(format!("as_type<half>(ushort(0x{h:04x}u))"))
+                }
+                Const::Undef => Ok("0.0h".into()),
+                _ => Err("half_const_ty"),
+            },
+            _ => Err("half_expr_non_half"),
+        }
+    }
+
     fn bind_lhs(&self, id: u32, mty: MslTy, ind: &str) -> Result<String, &'static str> {
         if self.hoisted.contains(&id) {
             Ok(format!("{ind}v{id}"))
+        } else if self.half_vals.contains(&id) {
+            Ok(format!("{ind}half v{id}"))
         } else {
             let ct = mty.c_type().ok_or("lhs_no_ctype")?;
             Ok(format!("{ind}{ct} v{id}"))
@@ -1346,9 +1686,18 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
                 Op::Phi(_) | Op::Gep(_, _, _) => {}
                 Op::Bin(op, a, c) => {
                     let lhs = self.bind_lhs(id, mty, ind)?;
-                    let ea = self.val_expr(a)?;
-                    let ec = self.val_expr(c)?;
-                    let rhs = if mty == MslTy::F32 {
+                    let rhs = if self.half_vals.contains(&id) {
+                        let ha = self.half_expr(a)?;
+                        let hc = self.half_expr(c)?;
+                        match op {
+                            Bin::Add => format!("({ha} + {hc})"),
+                            Bin::Sub => format!("({ha} - {hc})"),
+                            Bin::Mul => format!("({ha} * {hc})"),
+                            _ => return Err("half_bin_op"),
+                        }
+                    } else if mty == MslTy::F32 {
+                        let ea = self.val_expr(a)?;
+                        let ec = self.val_expr(c)?;
                         match op {
                             Bin::Add => format!("({ea} + {ec})"),
                             Bin::Sub => format!("({ea} - {ec})"),
@@ -1358,6 +1707,8 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
                             _ => return Err("f32_bin_op"),
                         }
                     } else {
+                        let ea = self.val_expr(a)?;
+                        let ec = self.val_expr(c)?;
                         let (s_ty, u_ty) = match mty {
                             MslTy::Bool => ("bool", "bool"),
                             MslTy::U8 => ("char", "uchar"),
@@ -1476,10 +1827,46 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
                 }
                 Op::Cmp(p, a, c) => {
                     let lhs = self.bind_lhs(id, MslTy::Bool, ind)?;
-                    let ea = self.val_expr(a)?;
-                    let ec = self.val_expr(c)?;
                     let src_ty = self.val_ty(a);
-                    let rhs = if src_ty == MslTy::F32 {
+                    let rhs = if src_ty == MslTy::F32
+                        && self.is_half_val(a)
+                        && self.is_half_val(c)
+                        && matches!(
+                            p,
+                            pred::FALSE
+                                | pred::TRUE
+                                | pred::OEQ
+                                | pred::OGT
+                                | pred::OGE
+                                | pred::OLT
+                                | pred::OLE
+                                | pred::UGT
+                                | pred::UGE
+                                | pred::ULT
+                                | pred::ULE
+                                | pred::UNE
+                        )
+                    {
+                        let ha = self.half_expr(a)?;
+                        let hc = self.half_expr(c)?;
+                        match p {
+                            pred::FALSE => "false".into(),
+                            pred::TRUE => "true".into(),
+                            pred::OEQ => format!("({ha} == {hc})"),
+                            pred::OGT => format!("({ha} > {hc})"),
+                            pred::OGE => format!("({ha} >= {hc})"),
+                            pred::OLT => format!("({ha} < {hc})"),
+                            pred::OLE => format!("({ha} <= {hc})"),
+                            pred::UGT => format!("(!({ha} <= {hc}))"),
+                            pred::UGE => format!("(!({ha} < {hc}))"),
+                            pred::ULT => format!("(!({ha} >= {hc}))"),
+                            pred::ULE => format!("(!({ha} > {hc}))"),
+                            pred::UNE => format!("({ha} != {hc})"),
+                            _ => unreachable!(),
+                        }
+                    } else if src_ty == MslTy::F32 {
+                        let ea = self.val_expr(a)?;
+                        let ec = self.val_expr(c)?;
                         match p {
                             pred::FALSE => "false".into(),
                             pred::TRUE => "true".into(),
@@ -1499,6 +1886,8 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
                             _ => return Err("fcmp_pred"),
                         }
                     } else {
+                        let ea = self.val_expr(a)?;
+                        let ec = self.val_expr(c)?;
                         let s = match src_ty {
                             MslTy::Bool => "bool",
                             MslTy::U8 => "char",
@@ -1526,8 +1915,11 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
                 Op::Select(cond, t, f) => {
                     let lhs = self.bind_lhs(id, mty, ind)?;
                     let ec = self.val_expr(cond)?;
-                    let et = self.val_expr(t)?;
-                    let ef = self.val_expr(f)?;
+                    let (et, ef) = if self.half_vals.contains(&id) {
+                        (self.half_expr(t)?, self.half_expr(f)?)
+                    } else {
+                        (self.val_expr(t)?, self.val_expr(f)?)
+                    };
                     let _ = writeln!(self.out, "{lhs} = ({ec} ? {et} : {ef});");
                 }
                 Op::Extract(agg, idx) => {
@@ -1647,27 +2039,29 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
         if phis.is_empty() {
             return Ok(());
         }
-        let mut moves: Vec<(u32, MslTy, String)> = Vec::new();
+        let mut moves: Vec<(u32, MslTy, bool, String)> = Vec::new();
         for pid in phis {
             let mty = self.classify_ty(self.m.insts[pid as usize].ty);
+            let is_half = self.half_vals.contains(&pid);
             if let Op::Phi(entries) = &self.m.insts[pid as usize].op {
                 if let Some(&(v, _)) = entries.iter().find(|&&(_, bb)| bb == src) {
                     if v != V::Inst(pid) {
-                        moves.push((pid, mty, self.val_expr(v)?));
+                        let expr = if is_half { self.half_expr(v)? } else { self.val_expr(v)? };
+                        moves.push((pid, mty, is_half, expr));
                     }
                 }
             }
         }
         if moves.len() <= 1 {
-            for (pid, _, expr) in moves {
+            for (pid, _, _, expr) in moves {
                 let _ = writeln!(self.out, "{ind}v{pid} = {expr};");
             }
         } else {
             // Evaluate all RHS into temporaries first so cyclic PHIs are exact.
             let mut tmps = Vec::with_capacity(moves.len());
-            for (pid, mty, expr) in moves {
+            for (pid, mty, is_half, expr) in moves {
                 let t = self.next_tmp();
-                let ct = mty.c_type().ok_or("phi_tmp_ty")?;
+                let ct = if is_half { "half" } else { mty.c_type().ok_or("phi_tmp_ty")? };
                 let _ = writeln!(self.out, "{ind}{ct} _p{t} = {expr};");
                 tmps.push((pid, t));
             }
@@ -1685,11 +2079,11 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
         self.handles.get(&id).ok_or("handle_unknown")
     }
 
-    fn rq_of(&self, v: V) -> Result<(u32, u32), &'static str> {
+    fn rq_of(&self, v: V) -> Result<(u32, u32, bool), &'static str> {
         let V::Inst(id) = v else {
             return Err("rq_non_inst");
         };
-        self.ray_queries.get(&id).copied().map(|flags| (id, flags)).ok_or("rq_unknown")
+        self.ray_queries.get(&id).copied().map(|(flags, stateless)| (id, flags, stateless)).ok_or("rq_unknown")
     }
 
     /// Emit code defining `ulong _ptr = ...; uint _sz = ...;` for a raw/structured buffer handle.
@@ -1831,9 +2225,23 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
         }
 
         match opcode {
-            // --- Unary f32 ---
-            6 => self.emit_simple(id, mty, ind, format!("fabs({})", self.val_expr(args[1])?))?,
-            7 => self.emit_simple(id, mty, ind, format!("saturate({})", self.val_expr(args[1])?))?,
+            // --- Unary f32 (or native half) ---
+            6 => {
+                let expr = if self.half_vals.contains(&id) {
+                    format!("fabs({})", self.half_expr(args[1])?)
+                } else {
+                    format!("fabs({})", self.val_expr(args[1])?)
+                };
+                self.emit_simple(id, mty, ind, expr)?;
+            }
+            7 => {
+                let expr = if self.half_vals.contains(&id) {
+                    format!("saturate({})", self.half_expr(args[1])?)
+                } else {
+                    format!("saturate({})", self.val_expr(args[1])?)
+                };
+                self.emit_simple(id, mty, ind, expr)?;
+            }
             8 => self.emit_simple(id, MslTy::Bool, ind, format!("msl_isnan({})", self.val_expr(args[1])?))?,
             9 => self.emit_simple(id, MslTy::Bool, ind, format!("msl_isinf({})", self.val_expr(args[1])?))?,
             10 => self.emit_simple(id, MslTy::Bool, ind, format!("msl_isfinite({})", self.val_expr(args[1])?))?,
@@ -1864,20 +2272,36 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
             34 => self.emit_simple(id, mty, ind, format!("msl_firstbit_shi(int({}))", self.val_expr(args[1])?))?,
 
             // --- Binary ---
-            35 => self.emit_simple(id, mty, ind, format!("fmax({}, {})", self.val_expr(args[1])?, self.val_expr(args[2])?))?,
-            36 => self.emit_simple(id, mty, ind, format!("fmin({}, {})", self.val_expr(args[1])?, self.val_expr(args[2])?))?,
+            35 => {
+                let expr = if self.half_vals.contains(&id) {
+                    format!("fmax({}, {})", self.half_expr(args[1])?, self.half_expr(args[2])?)
+                } else {
+                    format!("fmax({}, {})", self.val_expr(args[1])?, self.val_expr(args[2])?)
+                };
+                self.emit_simple(id, mty, ind, expr)?;
+            }
+            36 => {
+                let expr = if self.half_vals.contains(&id) {
+                    format!("fmin({}, {})", self.half_expr(args[1])?, self.half_expr(args[2])?)
+                } else {
+                    format!("fmin({}, {})", self.val_expr(args[1])?, self.val_expr(args[2])?)
+                };
+                self.emit_simple(id, mty, ind, expr)?;
+            }
             37 => self.emit_simple(id, mty, ind, format!("uint(max(int({}), int({})))", self.val_expr(args[1])?, self.val_expr(args[2])?))?,
             38 => self.emit_simple(id, mty, ind, format!("uint(min(int({}), int({})))", self.val_expr(args[1])?, self.val_expr(args[2])?))?,
             39 => self.emit_simple(id, mty, ind, format!("max({}, {})", self.val_expr(args[1])?, self.val_expr(args[2])?))?,
             40 => self.emit_simple(id, mty, ind, format!("min({}, {})", self.val_expr(args[1])?, self.val_expr(args[2])?))?,
 
             // --- Tertiary ---
-            46 | 47 => self.emit_simple(
-                id,
-                mty,
-                ind,
-                format!("fma({}, {}, {})", self.val_expr(args[1])?, self.val_expr(args[2])?, self.val_expr(args[3])?),
-            )?,
+            46 | 47 => {
+                let expr = if self.half_vals.contains(&id) {
+                    format!("fma({}, {}, {})", self.half_expr(args[1])?, self.half_expr(args[2])?, self.half_expr(args[3])?)
+                } else {
+                    format!("fma({}, {}, {})", self.val_expr(args[1])?, self.val_expr(args[2])?, self.val_expr(args[3])?)
+                };
+                self.emit_simple(id, mty, ind, expr)?;
+            }
             48 => self.emit_simple(
                 id,
                 mty,
@@ -1905,15 +2329,32 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
 
             // --- Legacy f16 <-> f32 & dot4 ---
             130 => {
-                let ev = self.val_expr(args[1])?;
-                let expr = if msl_nobounds() {
-                    format!("uint(as_type<ushort>(half({ev})))")
+                let expr = if self.is_half_val(args[1]) {
+                    let ha = self.half_expr(args[1])?;
+                    if msl_nobounds() {
+                        format!("uint(as_type<ushort>({ha}))")
+                    } else {
+                        format!("msl_half_to_u16({ha})")
+                    }
                 } else {
-                    format!("msl_f32_to_f16({ev})")
+                    let ev = self.val_expr(args[1])?;
+                    if msl_nobounds() {
+                        format!("uint(as_type<ushort>(half({ev})))")
+                    } else {
+                        format!("msl_f32_to_f16({ev})")
+                    }
                 };
                 self.emit_simple(id, mty, ind, expr)?;
             }
-            131 => self.emit_simple(id, mty, ind, format!("msl_f16_to_f32({})", self.val_expr(args[1])?))?,
+            131 => {
+                let ev = self.val_expr(args[1])?;
+                let expr = if self.half_vals.contains(&id) {
+                    format!("as_type<half>(ushort(({ev}) & 0xffffu))")
+                } else {
+                    format!("msl_f16_to_f32({ev})")
+                };
+                self.emit_simple(id, mty, ind, expr)?;
+            }
             163 => self.emit_simple(
                 id,
                 mty,
@@ -2878,7 +3319,7 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
                 if args.len() < 13 {
                     return Err("rq_trace_args");
                 }
-                let (rq_id, static_flags) = self.rq_of(args[1])?;
+                let (rq_id, static_flags, stateless) = self.rq_of(args[1])?;
                 let h = self.handle_of(args[2])?.clone();
                 if h.kind() != 16 {
                     return Err("rq_handle_not_rtas");
@@ -2895,39 +3336,49 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
                 let dz = self.val_expr(args[11])?;
                 let tmax = self.val_expr(args[12])?;
                 let _ = writeln!(self.out, "{ind}_rqh{rq_id} = reinterpret_cast<const device MslAsHeader *>({ptr});");
-                let _ = writeln!(
-                    self.out,
-                    "{ind}if (_rqh{rq_id} != nullptr) {{ _rq{rq_id}.reset(ray(float3({ox}, {oy}, {oz}), float3({dx}, {dy}, {dz}), {tmin}, {tmax}), _rqh{rq_id}->as, {mask}, msl_ray_params({static_flags}u | ({dyn_flags}))); }}"
-                );
+                if stateless {
+                    let _ = writeln!(
+                        self.out,
+                        "{ind}if (_rqh{rq_id} != nullptr) {{ _rqr{rq_id} = msl_ray_intersect(_rqh{rq_id}, ray(float3({ox}, {oy}, {oz}), float3({dx}, {dy}, {dz}), {tmin}, {tmax}), {mask}, {static_flags}u | ({dyn_flags})); }}"
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "{ind}if (_rqh{rq_id} != nullptr) {{ _rq{rq_id}.reset(ray(float3({ox}, {oy}, {oz}), float3({dx}, {dy}, {dz}), {tmin}, {tmax}), _rqh{rq_id}->as, {mask}, msl_ray_params({static_flags}u | ({dyn_flags}))); }}"
+                    );
+                }
             }
             180 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
-                self.emit_simple(id, MslTy::Bool, ind, format!("(_rqh{rq_id} != nullptr && _rq{rq_id}.next())"))?;
+                let (rq_id, _, stateless) = self.rq_of(args[1])?;
+                let expr = if stateless {
+                    "false".to_string()
+                } else {
+                    format!("(_rqh{rq_id} != nullptr && _rq{rq_id}.next())")
+                };
+                self.emit_simple(id, MslTy::Bool, ind, expr)?;
             }
             181 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
+                let (rq_id, _, _) = self.rq_of(args[1])?;
                 let _ = writeln!(self.out, "{ind}if (_rqh{rq_id} != nullptr) {{ _rq{rq_id}.abort(); }}");
             }
             182 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
+                let (rq_id, _, _) = self.rq_of(args[1])?;
                 let _ = writeln!(
                     self.out,
                     "{ind}if (_rqh{rq_id} != nullptr) {{ _rq{rq_id}.commit_triangle_intersection(); }}"
                 );
             }
             184 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
-                self.emit_simple(
-                    id,
-                    MslTy::U32,
-                    ind,
-                    format!(
-                        "((_rqh{rq_id} != nullptr && _rq{rq_id}.get_committed_intersection_type() == intersection_type::triangle) ? 1u : 0u)"
-                    ),
-                )?;
+                let (rq_id, _, stateless) = self.rq_of(args[1])?;
+                let hit = if stateless {
+                    format!("(_rqh{rq_id} != nullptr && _rqr{rq_id}.type == intersection_type::triangle)")
+                } else {
+                    format!("(_rqh{rq_id} != nullptr && _rq{rq_id}.get_committed_intersection_type() == intersection_type::triangle)")
+                };
+                self.emit_simple(id, MslTy::U32, ind, format!("({hit} ? 1u : 0u)"))?;
             }
             185 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
+                let (rq_id, _, _) = self.rq_of(args[1])?;
                 self.emit_simple(
                     id,
                     MslTy::U32,
@@ -2938,70 +3389,105 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
                 )?;
             }
             191 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
+                let (rq_id, _, _) = self.rq_of(args[1])?;
                 self.emit_simple(id, MslTy::Bool, ind, format!("_rq{rq_id}.is_candidate_triangle_front_facing()"))?;
             }
             192 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
-                self.emit_simple(id, MslTy::Bool, ind, format!("_rq{rq_id}.is_committed_triangle_front_facing()"))?;
+                let (rq_id, _, stateless) = self.rq_of(args[1])?;
+                let expr = if stateless {
+                    format!("_rqr{rq_id}.triangle_front_facing")
+                } else {
+                    format!("_rq{rq_id}.is_committed_triangle_front_facing()")
+                };
+                self.emit_simple(id, MslTy::Bool, ind, expr)?;
             }
             193 | 194 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
+                let (rq_id, _, stateless) = self.rq_of(args[1])?;
                 let comp = self.const_u32(args[2]).ok_or("rq_bary_comp")?;
                 let axis = match comp {
                     0 => "x",
                     1 => "y",
                     _ => return Err("rq_bary_comp_oob"),
                 };
-                let method = if opcode == 194 {
-                    "get_committed_triangle_barycentric_coord"
+                let expr = if opcode == 194 && stateless {
+                    format!("_rqr{rq_id}.triangle_barycentric_coord.{axis}")
                 } else {
-                    "get_candidate_triangle_barycentric_coord"
+                    let method = if opcode == 194 {
+                        "get_committed_triangle_barycentric_coord"
+                    } else {
+                        "get_candidate_triangle_barycentric_coord"
+                    };
+                    format!("_rq{rq_id}.{method}().{axis}")
                 };
-                self.emit_simple(id, MslTy::F32, ind, format!("_rq{rq_id}.{method}().{axis}"))?;
+                self.emit_simple(id, MslTy::F32, ind, expr)?;
             }
             199 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
+                let (rq_id, _, _) = self.rq_of(args[1])?;
                 self.emit_simple(id, MslTy::F32, ind, format!("_rq{rq_id}.get_candidate_triangle_distance()"))?;
             }
             200 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
-                self.emit_simple(id, MslTy::F32, ind, format!("_rq{rq_id}.get_committed_distance()"))?;
+                let (rq_id, _, stateless) = self.rq_of(args[1])?;
+                let expr = if stateless {
+                    format!("_rqr{rq_id}.distance")
+                } else {
+                    format!("_rq{rq_id}.get_committed_distance()")
+                };
+                self.emit_simple(id, MslTy::F32, ind, expr)?;
             }
             201 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
+                let (rq_id, _, _) = self.rq_of(args[1])?;
                 self.emit_simple(id, MslTy::U32, ind, format!("_rq{rq_id}.get_candidate_instance_id()"))?;
             }
             202 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
+                let (rq_id, _, _) = self.rq_of(args[1])?;
                 self.emit_simple(id, MslTy::U32, ind, format!("_rq{rq_id}.get_candidate_user_instance_id()"))?;
             }
             203 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
+                let (rq_id, _, _) = self.rq_of(args[1])?;
                 self.emit_simple(id, MslTy::U32, ind, format!("_rq{rq_id}.get_candidate_geometry_id()"))?;
             }
             204 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
+                let (rq_id, _, _) = self.rq_of(args[1])?;
                 self.emit_simple(id, MslTy::U32, ind, format!("_rq{rq_id}.get_candidate_primitive_id()"))?;
             }
             207 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
-                self.emit_simple(id, MslTy::U32, ind, format!("_rq{rq_id}.get_committed_instance_id()"))?;
+                let (rq_id, _, stateless) = self.rq_of(args[1])?;
+                let expr = if stateless {
+                    format!("_rqr{rq_id}.instance_id")
+                } else {
+                    format!("_rq{rq_id}.get_committed_instance_id()")
+                };
+                self.emit_simple(id, MslTy::U32, ind, expr)?;
             }
             208 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
-                self.emit_simple(id, MslTy::U32, ind, format!("_rq{rq_id}.get_committed_user_instance_id()"))?;
+                let (rq_id, _, stateless) = self.rq_of(args[1])?;
+                let expr = if stateless {
+                    format!("_rqr{rq_id}.user_instance_id")
+                } else {
+                    format!("_rq{rq_id}.get_committed_user_instance_id()")
+                };
+                self.emit_simple(id, MslTy::U32, ind, expr)?;
             }
             209 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
-                self.emit_simple(id, MslTy::U32, ind, format!("_rq{rq_id}.get_committed_geometry_id()"))?;
+                let (rq_id, _, stateless) = self.rq_of(args[1])?;
+                let expr = if stateless {
+                    format!("_rqr{rq_id}.geometry_id")
+                } else {
+                    format!("_rq{rq_id}.get_committed_geometry_id()")
+                };
+                self.emit_simple(id, MslTy::U32, ind, expr)?;
             }
             210 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
-                self.emit_simple(id, MslTy::U32, ind, format!("_rq{rq_id}.get_committed_primitive_id()"))?;
+                let (rq_id, _, stateless) = self.rq_of(args[1])?;
+                let expr = if stateless {
+                    format!("_rqr{rq_id}.primitive_id")
+                } else {
+                    format!("_rq{rq_id}.get_committed_primitive_id()")
+                };
+                self.emit_simple(id, MslTy::U32, ind, expr)?;
             }
             214 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
+                let (rq_id, _, _) = self.rq_of(args[1])?;
                 self.emit_simple(
                     id,
                     MslTy::U32,
@@ -3010,12 +3496,17 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
                 )?;
             }
             215 => {
-                let (rq_id, _) = self.rq_of(args[1])?;
+                let (rq_id, _, stateless) = self.rq_of(args[1])?;
+                let inst_id = if stateless {
+                    format!("_rqr{rq_id}.instance_id")
+                } else {
+                    format!("_rq{rq_id}.get_committed_instance_id()")
+                };
                 self.emit_simple(
                     id,
                     MslTy::U32,
                     ind,
-                    format!("msl_rq_contrib(_rqh{rq_id}, _rq{rq_id}.get_committed_instance_id())"),
+                    format!("msl_rq_contrib(_rqh{rq_id}, {inst_id})"),
                 )?;
             }
 
@@ -3368,19 +3859,71 @@ mod tests {
         let opaque = super::synthetic_rayquery_msl_for_test(false)
             .expect("opaque RayQuery module emits Direct MSL");
         assert!(opaque.contains("using namespace raytracing;"), "{opaque}");
-        assert!(opaque.contains("intersection_query<triangle_data, instancing>"), "{opaque}");
-        assert!(opaque.contains(".reset(ray("), "{opaque}");
-        assert!(opaque.contains(".next()"), "{opaque}");
-        assert!(opaque.contains("get_committed_intersection_type()"), "{opaque}");
-        assert!(opaque.contains("get_committed_distance()"), "{opaque}");
-        assert!(opaque.contains("get_committed_user_instance_id()"), "{opaque}");
+        assert!(opaque.contains("intersector<triangle_data, instancing>::result_type"), "{opaque}");
+        assert!(opaque.contains("msl_ray_intersect("), "{opaque}");
+        assert!(!opaque.contains("intersection_query<triangle_data, instancing>"), "{opaque}");
+        assert!(opaque.contains(".distance"), "{opaque}");
+        assert!(opaque.contains(".user_instance_id"), "{opaque}");
         assert!(opaque.contains("msl_rq_contrib("), "{opaque}");
 
         let cand = super::synthetic_rayquery_msl_for_test(true)
             .expect("candidate-body RayQuery module emits Direct MSL");
+        assert!(cand.contains("intersection_query<triangle_data, instancing>"), "{cand}");
         assert!(cand.contains("commit_triangle_intersection()"), "{cand}");
         assert!(cand.contains("get_candidate_triangle_distance()"), "{cand}");
         assert!(cand.contains("is_candidate_triangle_front_facing()"), "{cand}");
+    }
+
+    #[test]
+    fn half_narrowing_keeps_f16_chains_in_native_half_registers() {
+        // Verify exact f32 <-> f16 round-trip classification.
+        assert_eq!(f32_exact_half(0.0f32.to_bits()), Some(0x0000));
+        assert_eq!(f32_exact_half((-0.0f32).to_bits()), Some(0x8000));
+        assert_eq!(f32_exact_half(1.0f32.to_bits()), Some(0x3c00));
+        assert_eq!(f32_exact_half(0.5f32.to_bits()), Some(0x3800));
+        assert_eq!(f32_exact_half(f32::INFINITY.to_bits()), Some(0x7c00));
+        assert_eq!(f32_exact_half(f32::NEG_INFINITY.to_bits()), Some(0xfc00));
+        assert_eq!(f32_exact_half((1.0f32 / 16777216.0).to_bits()), Some(0x0001)); // 2^-24 min subnormal
+        assert_eq!(f32_exact_half(0.1f32.to_bits()), None); // inexact in f16
+        assert_eq!(f32_exact_half(f32::NAN.to_bits()), None);
+
+        use super::super::Attr;
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let ty_tid = m.func_ty(i32t, vec![i32t, i32t]);
+        let f_tid = m.function("dx.op.threadId.i32", ty_tid, Some(Attr::ReadNone), false);
+        let ty_u2f = m.func_ty(f32t, vec![i32t, i32t]);
+        let f_f16_to_f32 = m.function("dx.op.legacyF16ToF32.f32", ty_u2f, Some(Attr::ReadNone), false);
+        let ty_f2u = m.func_ty(i32t, vec![i32t, f32t]);
+        let f_f32_to_f16 = m.function("dx.op.legacyF32ToF16.f32", ty_f2u, Some(Attr::ReadNone), false);
+        let ty_un = m.func_ty(f32t, vec![i32t, f32t]);
+        let f_unary = m.function("dx.op.unary.f32", ty_un, Some(Attr::ReadNone), false);
+        let ty_bin = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let f_binary = m.function("dx.op.binary.f32", ty_bin, Some(Attr::ReadNone), false);
+        let b = m.new_block();
+        let op93 = m.i32(93);
+        let zero = m.i32(0);
+        let tid = m.call(b, f_tid, vec![op93, zero]);
+        let op131 = m.i32(131);
+        let h = m.call(b, f_f16_to_f32, vec![op131, tid]);
+        let op6 = m.i32(6);
+        let a = m.call(b, f_unary, vec![op6, h]);
+        let op35 = m.i32(35);
+        let half_c = m.f32(0.5f32.to_bits());
+        let mx = m.call(b, f_binary, vec![op35, a, half_c]);
+        let op130 = m.i32(130);
+        let _packed = m.call(b, f_f32_to_f16, vec![op130, mx]);
+        m.terminate(b, Term::Ret);
+
+        let msl = emit_compute_msl(&m, &MslRootMap { threads: [32, 1, 1], ..Default::default() })
+            .expect("f16 chain emits Direct MSL");
+        assert!(msl.contains("half v"), "expected native half registers:\n{msl}");
+        assert!(msl.contains("as_type<half>(ushort("), "expected direct half unpack:\n{msl}");
+        assert!(msl.contains("msl_half_to_u16(") || msl.contains("uint(as_type<ushort>(v"), "expected direct half repack:\n{msl}");
     }
 }
 

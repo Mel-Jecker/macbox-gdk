@@ -1817,7 +1817,7 @@ static int drawable_max_limit(uint32_t *out_w, uint32_t *out_h)
         if (!v) return;
         const char *s = v;
         while (*s == ' ' || *s == '\t') s++;
-        if (*s == '\0') return;
+        if (*s == '\0' || !strcmp(s, "0") || !strcasecmp(s, "off") || !strcasecmp(s, "none") || !strcasecmp(s, "false")) return;
         if (*s < '0' || *s > '9') {
             fprintf(stderr, "macbox_metal: ignoring invalid MACBOX_DRAWABLE_MAX=%s (expected WIDTHxHEIGHT)\n", v);
             return;
@@ -1893,7 +1893,7 @@ static CGSize fit_layer(void)
         if (!vsync_cfg && [layer respondsToSelector:@selector(setDisplaySyncEnabled:)]) {
             layer.displaySyncEnabled = NO;
         }
-        if ((mfx_fg_enabled || !vsync_cfg) && layer.maximumDrawableCount < 3)
+        if (layer.maximumDrawableCount < 3)
             layer.maximumDrawableCount = 3;
         CGSize points = layer.bounds.size;
         CGFloat scale = window_scale();
@@ -2304,7 +2304,7 @@ static NTSTATUS make_layer(void *p)
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with MACBOX_METAL_FPS_OVERLAY=0).
-static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline;
+static id<MTLRenderPipelineState> present_pipeline, present_composite_pipeline, overlay_pipeline, fps_hud_pipeline;
 struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
@@ -2326,6 +2326,12 @@ static NSString *const PRESENT_SOURCE = @
     "fragment float4 present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
     "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
+    "}\n"
+    "fragment float4 present_composite_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]], texture2d<float> overlay [[texture(1)]]) {\n"
+    "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    "    float3 p = plane.sample(s, v.uv).rgb;\n"
+    "    float4 o = overlay.sample(s, v.uv);\n"
+    "    return float4(mix(p, o.rgb, o.a), 1);\n"
     "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
@@ -2527,7 +2533,7 @@ struct present_mfx_state {
 
 static struct present_mfx_state pres_mfx_sync;
 static struct present_mfx_state pres_mfx_interp;
-static struct present_mfx_state pres_mfx_ap[2];
+static struct present_mfx_state pres_mfx_ap;
 
 // Optional MetalFX spatial upscale pass during presentation (`MACBOX_PRESENT_METALFX=1`).
 // Activates only when `src` is strictly smaller than the fitted destination viewport
@@ -3016,7 +3022,10 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.fragmentFunction = [library newFunctionWithName:@"present_fragment"];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
-    // The overlay plane over it: lerp by the overlay's alpha (composite.rs).
+    // Single-pass fused plane + overlay composite (avoids a second fullscreen blend pass).
+    d.fragmentFunction = [library newFunctionWithName:@"present_composite_fragment"];
+    present_composite_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    // Fallback overlay-only plane blend (used if present_composite_pipeline failed).
     d.fragmentFunction = [library newFunctionWithName:@"overlay_fragment"];
     d.colorAttachments[0].blendingEnabled = YES;
     d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
@@ -4140,9 +4149,12 @@ static void *ap_worker_main(void *unused)
                 pthread_mutex_unlock(&ap_lock);
                 continue;
             }
-            id<CAMetalDrawable> d_interp = layer ? [layer nextDrawable] : nil;
-            id<CAMetalDrawable> d_real = layer ? [layer nextDrawable] : nil;
-            if (d_interp && d_real && ap_queue) {
+            // Acquire and commit the interpolated frame BEFORE asking CAMetalLayer for
+            // the paced real drawable: holding 2 of 3 drawables at once while 1 is on
+            // glass starves 60 Hz fullscreen Direct-to-Display and triggers 1 s timeouts.
+            int ap_signaled = 0;
+            id<CAMetalDrawable> d_interp = (layer && ap_queue) ? [layer nextDrawable] : nil;
+            if (d_interp && ap_queue) {
                 // 1) Interpolated frame
                 id<MTLTexture> itarget = d_interp.texture;
                 MTLViewport ivp;
@@ -4161,19 +4173,26 @@ static void *ap_worker_main(void *unused)
                 id<MTLCommandBuffer> cb1 = [ap_queue commandBuffer];
                 [cb1 encodeWaitForEvent:ap_ready_ev value:job.ready_val];
                 id<MTLTexture> isrc = present_mfx_upscale(
-                    &pres_mfx_ap[0], cb1, job.out_c, (NSUInteger)ivp.width, (NSUInteger)ivp.height, nil);
+                    &pres_mfx_ap, cb1, job.out_c, (NSUInteger)ivp.width, (NSUInteger)ivp.height, nil);
                 id<MTLRenderCommandEncoder> ienc = [cb1 renderCommandEncoderWithDescriptor:ipass];
                 if (iletterboxed) {
                     [ienc setViewport:ivp];
                     [ienc setScissorRect:isc];
                 }
-                [ienc setRenderPipelineState:job.pipe];
-                [ienc setFragmentTexture:isrc atIndex:0];
-                [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                if (job.ov_c && overlay_pipeline) {
-                    [ienc setRenderPipelineState:overlay_pipeline];
-                    [ienc setFragmentTexture:job.ov_c atIndex:0];
+                if (job.ov_c && present_composite_pipeline) {
+                    [ienc setRenderPipelineState:present_composite_pipeline];
+                    [ienc setFragmentTexture:isrc atIndex:0];
+                    [ienc setFragmentTexture:job.ov_c atIndex:1];
                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                } else {
+                    [ienc setRenderPipelineState:job.pipe];
+                    [ienc setFragmentTexture:isrc atIndex:0];
+                    [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    if (job.ov_c && overlay_pipeline) {
+                        [ienc setRenderPipelineState:overlay_pipeline];
+                        [ienc setFragmentTexture:job.ov_c atIndex:0];
+                        [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    }
                 }
                 if (job.pov_c && overlay_pipeline) {
                     [ienc setRenderPipelineState:overlay_pipeline];
@@ -4193,65 +4212,79 @@ static void *ap_worker_main(void *unused)
                 fgp_watch(d_interp, 1, 0.0);
                 [cb1 presentDrawable:d_interp];
                 [cb1 commit];
+                d_interp = nil;
 
                 // 2) Paced real frame
-                id<MTLTexture> rtarget = d_real.texture;
-                MTLViewport rvp;
-                MTLScissorRect rsc;
-                int rletterboxed = 0;
-                present_fit_rect(job.cur_c, rtarget, &rvp, &rsc, &rletterboxed);
-                MTLRenderPassDescriptor *rpass = [MTLRenderPassDescriptor renderPassDescriptor];
-                rpass.colorAttachments[0].texture = rtarget;
-                rpass.colorAttachments[0].storeAction = MTLStoreActionStore;
-                if (rletterboxed) {
-                    rpass.colorAttachments[0].loadAction = MTLLoadActionClear;
-                    rpass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
-                } else {
-                    rpass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-                }
-                id<MTLCommandBuffer> cb2 = [ap_queue commandBuffer];
-                [cb2 encodeWaitForEvent:ap_ready_ev value:job.ready_val];
-                id<MTLTexture> rsrc = present_mfx_upscale(
-                    &pres_mfx_ap[1], cb2, job.cur_c, (NSUInteger)rvp.width, (NSUInteger)rvp.height, nil);
-                id<MTLRenderCommandEncoder> renc = [cb2 renderCommandEncoderWithDescriptor:rpass];
-                if (rletterboxed) {
-                    [renc setViewport:rvp];
-                    [renc setScissorRect:rsc];
-                }
-                [renc setRenderPipelineState:job.pipe];
-                [renc setFragmentTexture:rsrc atIndex:0];
-                [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                if (job.ov_c && overlay_pipeline) {
-                    [renc setRenderPipelineState:overlay_pipeline];
-                    [renc setFragmentTexture:job.ov_c atIndex:0];
-                    [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                }
-                if (job.pov_c && overlay_pipeline) {
-                    [renc setRenderPipelineState:overlay_pipeline];
-                    [renc setFragmentTexture:job.pov_c atIndex:0];
-                    [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                }
-                if (fps_overlay_enabled() && fps_hud_pipeline) {
-                    struct fps_hud_uniform rhud;
-                    fill_fps_hud(&rhud, (float)rvp.width, (float)rvp.height, 0, 1);
-                    [renc setRenderPipelineState:fps_hud_pipeline];
-                    [renc setVertexBytes:&rhud length:sizeof(rhud) atIndex:0];
-                    [renc setFragmentBytes:&rhud length:sizeof(rhud) atIndex:0];
-                    [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-                }
-                [renc endEncoding];
-                [cb2 encodeSignalEvent:ap_done_ev value:job.done_val];
-                u64 done_v = job.done_val;
-                [cb2 addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                    if (done.status == MTLCommandBufferStatusError) {
-                        bump_shared_event(ap_done_ev, done_v);
+                id<CAMetalDrawable> d_real = layer ? [layer nextDrawable] : nil;
+                if (d_real) {
+                    id<MTLTexture> rtarget = d_real.texture;
+                    MTLViewport rvp;
+                    MTLScissorRect rsc;
+                    int rletterboxed = 0;
+                    present_fit_rect(job.cur_c, rtarget, &rvp, &rsc, &rletterboxed);
+                    MTLRenderPassDescriptor *rpass = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpass.colorAttachments[0].texture = rtarget;
+                    rpass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    if (rletterboxed) {
+                        rpass.colorAttachments[0].loadAction = MTLLoadActionClear;
+                        rpass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+                    } else {
+                        rpass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                     }
-                }];
-                track_drawable_gpu(cb2);
-                fgp_watch(d_real, 2, job.pace_dt);
-                [cb2 presentDrawable:d_real afterMinimumDuration:job.pace_dt];
-                [cb2 commit];
-            } else if (ap_queue) {
+                    id<MTLCommandBuffer> cb2 = [ap_queue commandBuffer];
+                    [cb2 encodeWaitForEvent:ap_ready_ev value:job.ready_val];
+                    id<MTLTexture> rsrc = present_mfx_upscale(
+                        &pres_mfx_ap, cb2, job.cur_c, (NSUInteger)rvp.width, (NSUInteger)rvp.height, nil);
+                    id<MTLRenderCommandEncoder> renc = [cb2 renderCommandEncoderWithDescriptor:rpass];
+                    if (rletterboxed) {
+                        [renc setViewport:rvp];
+                        [renc setScissorRect:rsc];
+                    }
+                    if (job.ov_c && present_composite_pipeline) {
+                        [renc setRenderPipelineState:present_composite_pipeline];
+                        [renc setFragmentTexture:rsrc atIndex:0];
+                        [renc setFragmentTexture:job.ov_c atIndex:1];
+                        [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    } else {
+                        [renc setRenderPipelineState:job.pipe];
+                        [renc setFragmentTexture:rsrc atIndex:0];
+                        [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        if (job.ov_c && overlay_pipeline) {
+                            [renc setRenderPipelineState:overlay_pipeline];
+                            [renc setFragmentTexture:job.ov_c atIndex:0];
+                            [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        }
+                    }
+                    if (job.pov_c && overlay_pipeline) {
+                        [renc setRenderPipelineState:overlay_pipeline];
+                        [renc setFragmentTexture:job.pov_c atIndex:0];
+                        [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    }
+                    if (fps_overlay_enabled() && fps_hud_pipeline) {
+                        struct fps_hud_uniform rhud;
+                        fill_fps_hud(&rhud, (float)rvp.width, (float)rvp.height, 0, 1);
+                        [renc setRenderPipelineState:fps_hud_pipeline];
+                        [renc setVertexBytes:&rhud length:sizeof(rhud) atIndex:0];
+                        [renc setFragmentBytes:&rhud length:sizeof(rhud) atIndex:0];
+                        [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    }
+                    [renc endEncoding];
+                    [cb2 encodeSignalEvent:ap_done_ev value:job.done_val];
+                    u64 done_v = job.done_val;
+                    [cb2 addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                        if (done.status == MTLCommandBufferStatusError) {
+                            bump_shared_event(ap_done_ev, done_v);
+                        }
+                    }];
+                    track_drawable_gpu(cb2);
+                    fgp_watch(d_real, 2, job.pace_dt);
+                    [cb2 presentDrawable:d_real afterMinimumDuration:job.pace_dt];
+                    [cb2 commit];
+                    d_real = nil;
+                    ap_signaled = 1;
+                }
+            }
+            if (!ap_signaled && ap_queue) {
                 // Always advance ap_done_ev so ring-slot waits on `queue` never stall.
                 id<MTLCommandBuffer> cb_nop = [ap_queue commandBuffer];
                 [cb_nop encodeWaitForEvent:ap_ready_ev value:job.ready_val];
@@ -4882,13 +4915,20 @@ static NTSTATUS present(void *p)
                                     [ienc setViewport:ivp];
                                     [ienc setScissorRect:isc];
                                 }
-                                [ienc setRenderPipelineState:pipeline];
-                                [ienc setFragmentTexture:isrc atIndex:0];
-                                [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                                if (a->overlay && overlay_pipeline) {
-                                    [ienc setRenderPipelineState:overlay_pipeline];
-                                    [ienc setFragmentTexture:OBJ(a->overlay) atIndex:0];
+                                if (a->overlay && present_composite_pipeline) {
+                                    [ienc setRenderPipelineState:present_composite_pipeline];
+                                    [ienc setFragmentTexture:isrc atIndex:0];
+                                    [ienc setFragmentTexture:OBJ(a->overlay) atIndex:1];
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                                } else {
+                                    [ienc setRenderPipelineState:pipeline];
+                                    [ienc setFragmentTexture:isrc atIndex:0];
+                                    [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                                    if (a->overlay && overlay_pipeline) {
+                                        [ienc setRenderPipelineState:overlay_pipeline];
+                                        [ienc setFragmentTexture:OBJ(a->overlay) atIndex:0];
+                                        [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                                    }
                                 }
                                 if (a->plugin_overlay && overlay_pipeline) {
                                     [ienc setRenderPipelineState:overlay_pipeline];
@@ -5014,13 +5054,20 @@ static NTSTATUS present(void *p)
             [encoder setScissorRect:sc];
         }
         if (pipeline) {
-            [encoder setRenderPipelineState:pipeline];
-            [encoder setFragmentTexture:psrc atIndex:0];
-            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            if (a->overlay && overlay_pipeline) {
-                [encoder setRenderPipelineState:overlay_pipeline];
-                [encoder setFragmentTexture:OBJ(a->overlay) atIndex:0];
+            if (a->overlay && present_composite_pipeline) {
+                [encoder setRenderPipelineState:present_composite_pipeline];
+                [encoder setFragmentTexture:psrc atIndex:0];
+                [encoder setFragmentTexture:OBJ(a->overlay) atIndex:1];
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            } else {
+                [encoder setRenderPipelineState:pipeline];
+                [encoder setFragmentTexture:psrc atIndex:0];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                if (a->overlay && overlay_pipeline) {
+                    [encoder setRenderPipelineState:overlay_pipeline];
+                    [encoder setFragmentTexture:OBJ(a->overlay) atIndex:0];
+                    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                }
             }
             if (a->plugin_overlay && overlay_pipeline) {
                 [encoder setRenderPipelineState:overlay_pipeline];

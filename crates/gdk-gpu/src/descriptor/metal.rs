@@ -817,6 +817,7 @@ impl MetalHeap {
         let bit = 1u64 << (idx_u & 63);
         let new_shadow = tv.as_ref().and_then(|t| t.shadow.as_ref().map(|_| Arc::clone(t)));
         let new_range = tv.as_ref().map(|t| (t.va, t.len));
+        let new_view = tv.as_ref().map(Arc::clone);
         let old = if let Some(tv) = tv {
             self.typed_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
             self.typed_slots.write().unwrap_or_else(|e| e.into_inner()).insert(index, tv)
@@ -842,6 +843,19 @@ impl MetalHeap {
                 && LIVE_SHADOW_COUNT.load(Ordering::Relaxed) > 0
             {
                 live_shadow_sub(&s);
+            }
+        }
+        let same_view = match (&new_view, &old) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_view {
+            if let Some(v) = new_view {
+                live_typed_view_add(v);
+            }
+            if let Some(v) = &old {
+                live_typed_view_sub(v);
             }
         }
         let old_range = old.as_ref().map(|t| (t.va, t.len));
@@ -903,6 +917,7 @@ impl MetalHeap {
             if tv.shadow.is_some() && LIVE_SHADOW_COUNT.load(Ordering::Relaxed) > 0 {
                 live_shadow_sub(tv);
             }
+            live_typed_view_sub(tv);
             live_typed_range_sub(tv.va, tv.len);
         }
         old
@@ -2846,6 +2861,7 @@ impl Drop for MetalHeap {
                 if tv.shadow.is_some() {
                     live_shadow_sub(&tv);
                 }
+                live_typed_view_sub(&tv);
                 live_typed_range_sub(tv.va, tv.len);
             }
         }
@@ -3551,6 +3567,13 @@ pub(crate) struct TypedView {
     pub(crate) shadow: Option<ShadowSyncInfo>,
 }
 
+impl TypedView {
+    #[inline]
+    pub(crate) fn view_handle(&self) -> Handle {
+        self.view_handle
+    }
+}
+
 static NEXT_SHADOW_ID: AtomicU64 = AtomicU64::new(1);
 static LIVE_SHADOWS: RwLock<Option<HashMap<u64, (Arc<TypedView>, u32)>>> = RwLock::new(None);
 static LIVE_SHADOW_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -3667,7 +3690,34 @@ fn live_buf_uav_sub(va: u64, len: u64) {
 /// (which accesses memory through Apple Silicon's texture cache) without
 /// widening plain structured/raw buffer barriers to textures.
 static LIVE_TYPED_RANGES: RwLock<Option<HashMap<(u64, u64), u32>>> = RwLock::new(None);
+static LIVE_TYPED_VIEWS: RwLock<Option<HashMap<Handle, (Arc<TypedView>, u32)>>> = RwLock::new(None);
 static LIVE_TYPED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn live_typed_view_add(tv: Arc<TypedView>) {
+    if tv.va == 0 || tv.len == 0 || tv.view_handle == 0 {
+        return;
+    }
+    let mut guard = LIVE_TYPED_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::default);
+    map.entry(tv.view_handle)
+        .and_modify(|(_, c)| *c = c.saturating_add(1))
+        .or_insert((tv, 1));
+}
+
+fn live_typed_view_sub(tv: &TypedView) {
+    if tv.va == 0 || tv.len == 0 || tv.view_handle == 0 {
+        return;
+    }
+    let mut guard = LIVE_TYPED_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else { return };
+    if let Some((_, count)) = map.get_mut(&tv.view_handle) {
+        if *count <= 1 {
+            map.remove(&tv.view_handle);
+        } else {
+            *count -= 1;
+        }
+    }
+}
 
 fn live_typed_range_add(va: u64, len: u64) {
     if va == 0 || len == 0 {
@@ -3891,6 +3941,37 @@ pub(crate) fn has_live_typed_range(va: u64, len: u64) -> bool {
     let guard = LIVE_TYPED_RANGES.read().unwrap_or_else(|e| e.into_inner());
     let Some(map) = guard.as_ref() else { return false };
     map.keys().any(|&(s, l)| va < s.saturating_add(l) && s < end)
+}
+
+/// Collects every live `MTLTextureTypeTextureBuffer` [`TypedView`] overlapping
+/// `[va, va + len)` into `out` (deduplicated by `view_handle`), returning `true`
+/// if all overlapping views fit within `cap`. Used to pass exact `TextureBuffer`
+/// handles to `memoryBarrierWithResources:count:` instead of widening a buffer
+/// barrier to global `MTLBarrierScopeTextures`.
+pub(crate) fn live_typed_views_overlapping(
+    va: u64,
+    len: u64,
+    out: &mut Vec<Arc<TypedView>>,
+    cap: usize,
+) -> bool {
+    if va == 0 || len == 0 || LIVE_TYPED_COUNT.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    let end = va.saturating_add(len);
+    let guard = LIVE_TYPED_VIEWS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_ref() else { return true };
+    for (tv, _) in map.values() {
+        if va < tv.va.saturating_add(tv.len) && tv.va < end {
+            if out.iter().any(|e| e.view_handle == tv.view_handle) {
+                continue;
+            }
+            if out.len() >= cap {
+                return false;
+            }
+            out.push(Arc::clone(tv));
+        }
+    }
+    true
 }
 impl Drop for TypedView {
     fn drop(&mut self) {

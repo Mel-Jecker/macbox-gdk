@@ -6257,6 +6257,268 @@ fn contended_r32g32_uint_image_atomic_umax_matches_64bit_max() {
     }
 }
 
+/// Every 64-bit `R32G32_UINT` image atomic (not only `umax`) leaves the
+/// texels a 64-bit operation would under the lock emulation, and umax/umin
+/// also on the native Metal path (`atomic_locks=false`, Apple9+).
+#[test]
+fn r32g32_uint_image_atomics_match_64bit_ops() {
+    use crate::descriptor::metal::Entry;
+    use gdk_shader::emit::{self, root::{ParamKind, Visibility, with_root_signature}};
+    use gdk_shader::native::{ComputeIo, StageIo};
+    use gdk_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "r32g32_uint_image_atomics_match_64bit_ops";
+    let Some(m) = bridge(name) else { return };
+
+    const W: u32 = 4;
+    const GROUPS: u32 = 16;
+    const GROUP_THREADS: u32 = 64;
+    const TOTAL: usize = (GROUPS * GROUP_THREADS) as usize;
+
+    let s_mov_b32 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0;
+    let s_lshl_b32 = |sdst: u8, s0: u8, src1: u32| 0x8F00_0000 | (sdst as u32) << 16 | src1 << 8 | s0 as u32;
+    let s_load = |op: u32, sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
+        [
+            0x3D << 26 | op << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
+            (125 << 25) | (byte_off & 0x001f_ffff),
+        ]
+    };
+    let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u32| (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0;
+    let mubuf = |op: u32, vaddr: u8, vdata: u8, srsrc: u8| -> [u32; 2] {
+        [
+            0xE000_0000 | (op << 18) | (1 << 12),
+            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16) | (128 << 24),
+        ]
+    };
+    let mimg = |op: u32, vdata: u8, vaddr: u8, srsrc: u8, dmask: u32| -> [u32; 2] {
+        [
+            0xF000_0000 | (op << 18) | (1 << 12) | (dmask << 8) | (1 << 3),
+            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16),
+        ]
+    };
+    // v_mov_b32 vdst, literal
+    let v_mov_lit = |vdst: u8, k: u32| [0x7E00_0000 | (u32::from(vdst) << 17) | (1 << 9) | 255, k];
+
+    let mut empty_dxbc = Vec::with_capacity(32);
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    // The texels' starting value; cmpswap compares against it.
+    let seed = |tx: usize| 0x8000_0005_FFFF_FF00u64 + ((tx as u64) << 32);
+    // Thread `gid`'s value: high and low words vary independently, so a
+    // comparison or carry on one word only gives another result.
+    let value = |gid: usize| -> u64 {
+        let lo = (gid as u32).wrapping_mul(0x9E37_79B9) ^ 0x00FF_00FF;
+        let hi = ((gid as u32).wrapping_mul(0x85EB_CA77) >> 3) ^ if gid % 3 == 0 { 0x8000_0000 } else { 0 };
+        (u64::from(hi) << 32) | u64::from(lo)
+    };
+    type Fold = fn(u64, u64) -> u64;
+    let ops: [(&str, u32, Option<Fold>); 9] = [
+        ("umax", 0x17, Some(|a, b| a.max(b))),
+        ("umin", 0x15, Some(|a, b| a.min(b))),
+        ("smax", 0x16, Some(|a, b| (a as i64).max(b as i64) as u64)),
+        ("smin", 0x14, Some(|a, b| (a as i64).min(b as i64) as u64)),
+        ("add", 0x11, Some(u64::wrapping_add)),
+        ("and", 0x18, Some(|a, b| a & b)),
+        ("or", 0x19, Some(|a, b| a | b)),
+        ("xor", 0x1a, Some(|a, b| a ^ b)),
+        // One of the values (or the seed, for none); checked below.
+        ("cmpswap", 0x10, None),
+    ];
+
+    let native_supported = super::supports_rg32_shader_atomic();
+    let tex = m.texture(TextureArgs {
+        kind: texture::kind::TWO,
+        format: super::format::mtl::RG32_UINT,
+        width: W as u64,
+        height: 1,
+        depth: 1,
+        layers: 1,
+        levels: 1,
+        samples: 1,
+        usage: if native_supported { 1 | 2 | 0x20 } else { 1 | 2 },
+        ..Default::default()
+    }).expect("rg32_uint tex");
+    let in_bytes = TOTAL * 16;
+    let in_buf = m.new_buffer(in_bytes).expect("in_buf");
+    let up_buf = m.new_buffer(256).expect("up_buf");
+    let rb_buf = m.new_buffer(256).expect("rb_buf");
+    let heap = Memory::new(0x1_0000);
+    let wh = m.wrap(heap.at, heap.len).expect("wrap heap");
+    // SAFETY: `heap` holds well over 2 Entries.
+    unsafe {
+        let e = heap.at.cast::<Entry>();
+        e.add(0).write(Entry { gpu: 0, view: tex.resource_id, metadata: 0 });
+        e.add(1).write(Entry { gpu: in_buf.gpu, view: 0, metadata: in_bytes as u64 });
+    }
+    // SAFETY: `in_buf.cpu` points to `TOTAL * 16` bytes of shared memory.
+    let in_u32 = unsafe { std::slice::from_raw_parts_mut(in_buf.cpu as *mut u32, TOTAL * 4) };
+    for gid in 0..TOTAL {
+        let v = value(gid);
+        in_u32[gid * 4..gid * 4 + 4].copy_from_slice(&[gid as u32 % W, 0, v as u32, (v >> 32) as u32]);
+    }
+
+    let mut failures = Vec::new();
+    for (op_name, op, fold) in ops {
+        let cmpswap = fold.is_none();
+        let mut words = vec![
+            s_mov_b32(5, 0x80),
+            s_load(0x03, 8, 4, 0)[0],
+            s_load(0x03, 8, 4, 0)[1],
+            s_load(0x02, 16, 4, 32)[0],
+            s_load(0x02, 16, 4, 32)[1],
+            s_lshl_b32(20, 7, 128 + 6),
+            vop2(0x25, 1, 0, 20),
+            vop2(0x1A, 1, 1, 128 + 4),
+            mubuf(0x0e, 1, 2, 16)[0], // v[2:5] = x, y, lo, hi
+            mubuf(0x0e, 1, 2, 16)[1],
+        ];
+        if cmpswap {
+            // Data v[4:7] = (new, compare): compare is texel 0's seed, so
+            // only lanes on texel 0 can swap; the others leave their seeds.
+            words.extend(v_mov_lit(6, seed(0) as u32));
+            words.extend(v_mov_lit(7, (seed(0) >> 32) as u32));
+        }
+        words.extend(mimg(op, 4, 2, 8, if cmpswap { 0xF } else { 0x3 }));
+        words.push(0xBF81_0000);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![
+                UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 8, user_data: 4, slot: 1 },
+                UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+            ],
+            io: StageIo::Cs(ComputeIo { rsrc2: (7 << 1) | (1 << 7), threads: [GROUP_THREADS, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let ir = gdk_shader::ir::build(&native.code, false, 16).expect("ir");
+        let st = gdk_shader::structure::structure(&ir).expect("st");
+        let res = gdk_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("res");
+        let io = gdk_shader::io::raise(&ir, &native).expect("io");
+
+        for atomic_locks in [true, false] {
+            // The converter builds only umax/umin on RG32 textures (the
+            // others are refused, so `atomic_locks` stays on by default:
+            // `shader_cache::atomic_locks_for`).
+            if !atomic_locks && (!native_supported || !matches!(op_name, "umax" | "umin")) {
+                continue;
+            }
+            let opts = emit::Options {
+                view_marks: false,
+                atomic_locks,
+                atomic_lock_rounds: atomic_locks,
+                atomic_lock_helpers: atomic_locks,
+                atomic_lock_keys: atomic_locks,
+                host_wave32: true,
+                narrow_waves: true,
+                fast_math: true,
+                fast_flush: true,
+                ..emit::Options::default()
+            };
+            let sh = match emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts) {
+                Ok(sh) => sh,
+                Err(e) => {
+                    failures.push(format!("{op_name} locks={atomic_locks}: emit failed: {e}"));
+                    continue;
+                }
+            };
+            let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+            let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
+            let pipe = match m.compute_pipeline(&cont, false) {
+                Ok(p) => p,
+                Err(e) if e.contains("MACBOX_MSC_LIB") => {
+                    println!("SKIPPED {name}: {e}");
+                    return;
+                }
+                Err(e) => {
+                    failures.push(format!("{op_name} locks={atomic_locks}: pipeline failed: {e}"));
+                    continue;
+                }
+            };
+            let lock_bufs = built.marks.map(|_| {
+                let len = emit::VIEW_WRITES_BYTES as usize;
+                let mb = m.new_buffer(len).expect("marks_buf");
+                // SAFETY: `mb.cpu` points to `len >= 64` bytes of shared memory.
+                unsafe { *(mb.cpu as *mut u32) = emit::VIEW_MARK_NONE; }
+                (mb, m.new_buffer(len).expect("writes_buf"))
+            });
+            let mut args = Vec::new();
+            for (idx, param) in built.root.params.iter().enumerate() {
+                match param.kind {
+                    ParamKind::Constants { dwords } => args.extend(std::iter::repeat_n(0u8, dwords as usize * 4)),
+                    _ => {
+                        args.resize(args.len().next_multiple_of(8), 0);
+                        let addr = match (built.marks, &lock_bufs) {
+                            (Some((mi, _)), Some((mb, _))) if idx as u32 == mi => mb.gpu,
+                            (Some((_, wi)), Some((_, wb))) if idx as u32 == wi => wb.gpu,
+                            _ => 0,
+                        };
+                        args.extend_from_slice(&addr.to_le_bytes());
+                    }
+                }
+            }
+            // SAFETY: `up_buf.cpu` points to 256 bytes of shared memory.
+            let up = unsafe { std::slice::from_raw_parts_mut(up_buf.cpu as *mut u64, W as usize) };
+            for (tx, s) in up.iter_mut().enumerate() {
+                *s = seed(tx);
+            }
+            // SAFETY: `rb_buf.cpu` points to 256 bytes of shared memory.
+            unsafe { std::slice::from_raw_parts_mut(rb_buf.cpu as *mut u8, 256) }.fill(0xA5);
+            let mut s = Stream::default();
+            s.upload(up_buf.handle, 0, 256, 256, tex.handle, 0, 0, [0; 3], [W, 1, 1]);
+            s.barrier();
+            s.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), &args, [GROUPS, 1, 1]);
+            s.barrier();
+            s.download(tex.handle, 0, 0, [0; 3], [W, 1, 1], rb_buf.handle, 0, 256, 256);
+            let ser = m.submit(&mut s).expect("submit");
+            assert!(m.wait(ser, Duration::from_secs(10)) >= ser);
+            // SAFETY: GPU finished and `rb_buf.cpu` holds 4 `RG32_UINT` texels.
+            let got = unsafe { std::slice::from_raw_parts(rb_buf.cpu as *const u64, W as usize) }.to_vec();
+            for tx in 0..W as usize {
+                let mine = (0..TOTAL).filter(|g| g % W as usize == tx).map(value);
+                let ok = match fold {
+                    Some(f) => {
+                        let want = mine.fold(seed(tx), f);
+                        if got[tx] != want {
+                            failures.push(format!(
+                                "{op_name} locks={atomic_locks} texel {tx}: got {:#018x}, want {want:#018x}",
+                                got[tx]
+                            ));
+                        }
+                        continue;
+                    }
+                    // Texel 0: one lane's value won; the others: untouched.
+                    None if tx == 0 => mine.clone().any(|v| v == got[tx]),
+                    None => got[tx] == seed(tx),
+                };
+                if !ok {
+                    failures.push(format!("{op_name} locks={atomic_locks} texel {tx}: got {:#018x}", got[tx]));
+                }
+            }
+            println!("{op_name}: atomic_locks={atomic_locks} got={got:#018x?}");
+            if let Some((mb, wb)) = lock_bufs {
+                m.release(wb.handle);
+                m.release(mb.handle);
+            }
+            m.release(pipe.handle);
+        }
+    }
+    for h in [rb_buf.handle, up_buf.handle, in_buf.handle, tex.handle, wh.handle] {
+        m.release(h);
+    }
+    assert_eq!(m.errors(), 0);
+    assert!(failures.is_empty(), "64-bit image atomics differ:\n{}", failures.join("\n"));
+}
+
 #[test]
 fn bridge_vm_remap_and_detach_share_and_isolate_pages() {
     let Some(m) = bridge("bridge_vm_remap_and_detach_share_and_isolate_pages") else { return };
@@ -6338,4 +6600,72 @@ fn bridge_thread_qos_promote_and_demote_succeed() {
     .expect("qos thread panicked");
     assert!(promo_ok, "expected P-core QoS promotion to succeed");
     assert!(demo_ok, "expected E-core Utility QoS demotion to succeed");
+}
+
+#[test]
+fn fused_msaa_resolve_and_discard_produce_exact_pixels() {
+    let Some(m) = bridge("fused_msaa_resolve_and_discard_produce_exact_pixels") else { return };
+    for discard_src in [false, true] {
+        let msaa = m
+            .texture(TextureArgs {
+                kind: texture::kind::TWO_MULTISAMPLE,
+                format: format::mtl::RGBA8_UNORM,
+                width: 8,
+                height: 8,
+                samples: 4,
+                usage: 4, // RenderTarget
+                storage: 2, // Private
+                ..Default::default()
+            })
+            .expect("4x MSAA RT");
+        let dst = m
+            .texture(TextureArgs {
+                kind: texture::kind::TWO,
+                format: format::mtl::RGBA8_UNORM,
+                width: 8,
+                height: 8,
+                samples: 1,
+                usage: 1 | 4, // ShaderRead | RenderTarget
+                storage: 2,   // Private
+                ..Default::default()
+            })
+            .expect("1x resolve target");
+        let rb = m.new_buffer(256 * 8).expect("readback buffer");
+
+        let mut s = Stream::default();
+        s.pass(
+            &[(
+                super::stream::Attachment { texture: msaa.handle, level: 0, slice: 0, load: 1, store: 0 },
+                [32.0 / 255.0, 96.0 / 255.0, 160.0 / 255.0, 1.0],
+            )],
+            None,
+            None,
+            (8, 8),
+            4,
+            1,
+        );
+        s.end_pass();
+        s.barrier();
+        let rw = s.resolve(msaa.handle, 0, 0, dst.handle, 0, 0, 0, false);
+        if discard_src {
+            assert!(s.set_resolve_discard_src(rw));
+        }
+        s.barrier();
+        s.download(dst.handle, 0, 0, [0, 0, 0], [8, 8, 1], rb.handle, 0, 256, 256 * 8);
+
+        let serial = m.submit(&mut s).expect("submit fused MSAA resolve");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+
+        // SAFETY: GPU download completed; `rb.cpu` holds 8 rows x 256 bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(rb.cpu as *const u8, 256 * 8) };
+        for y in 0..8 {
+            for x in 0..8 {
+                let px = &bytes[y * 256 + x * 4..y * 256 + x * 4 + 4];
+                assert_eq!(px, &[32, 96, 160, 255], "fused MSAA resolve mismatch (discard_src={discard_src}) at ({x},{y})");
+            }
+        }
+        m.release(rb.handle);
+        m.release(dst.handle);
+        m.release(msaa.handle);
+    }
 }

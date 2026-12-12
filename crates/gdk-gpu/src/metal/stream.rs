@@ -709,7 +709,8 @@ impl Stream {
         dst_slice: u32,
         format: u64,
         depth: bool,
-    ) {
+    ) -> usize {
+        let at = self.words.len();
         self.push(
             Kind::Resolve,
             &[
@@ -721,6 +722,7 @@ impl Stream {
                 u64::from(depth),
             ],
         );
+        at
     }
 
     /// Generates an intermediate frame via `MTLFXFrameInterpolator` (macOS 26+),
@@ -830,7 +832,8 @@ impl Stream {
         size: (u32, u32),
         samples: u32,
         layers: u32,
-    ) {
+    ) -> usize {
+        let at = self.words.len();
         let mut o = [0u64; 52];
         for (i, (a, c)) in colors.iter().take(8).enumerate() {
             o[5 * i..5 * i + 5].copy_from_slice(&[a.texture, a.place(), a.actions(), pair(c[0], c[1]), pair(c[2], c[3])]);
@@ -843,6 +846,63 @@ impl Stream {
         }
         o[48..52].copy_from_slice(&[u64::from(size.0), u64::from(size.1), u64::from(samples), u64::from(layers)]);
         self.push(Kind::Pass, &o);
+        at
+    }
+
+    /// Returns `true` if every command emitted at or after `from_word` is a
+    /// `Kind::Barrier` (i.e. no draws, dispatches, copies, resolves, or passes
+    /// could have read a prior render target since `from_word`).
+    pub(crate) fn only_barriers_since(&self, from_word: usize) -> bool {
+        let mut at = from_word;
+        while at < self.words.len() {
+            let h = self.words[at];
+            let kind = h & 0xffff;
+            let len = ((h >> 16) & 0xffff) as usize;
+            if kind != Kind::Barrier as u64 || len == 0 || at + len > self.words.len() {
+                return false;
+            }
+            at += len;
+        }
+        true
+    }
+
+    /// Retroactively patches a recorded `Kind::Pass` attachment's store action
+    /// to `DontCare` (`1`). `slot` is `0..8` for color, `8` for depth, `9` for stencil.
+    pub(crate) fn set_pass_store_dont_care(&mut self, pass_word: usize, slot: usize) -> bool {
+        if pass_word + 53 > self.words.len() {
+            return false;
+        }
+        let h = self.words[pass_word];
+        if (h & 0xffff) != Kind::Pass as u64 || ((h >> 16) & 0xffff) != 53 {
+            return false;
+        }
+        let action_word = match slot {
+            0..=7 => pass_word + 1 + 5 * slot + 2,
+            8 => pass_word + 1 + 42,
+            9 => pass_word + 1 + 46,
+            _ => return false,
+        };
+        let tex_word = action_word - 2;
+        if self.words[tex_word] == 0 {
+            return false;
+        }
+        self.words[action_word] = (self.words[action_word] & !0xff00) | (1u64 << 8);
+        true
+    }
+
+    /// Marks a recorded `Kind::Resolve` as discarding its MSAA source (`o[5] |= 2`)
+    /// so the bridge can use `MTLStoreActionMultisampleResolve` instead of
+    /// `MTLStoreActionStoreAndMultisampleResolve`.
+    pub(crate) fn set_resolve_discard_src(&mut self, resolve_word: usize) -> bool {
+        if resolve_word + 7 > self.words.len() {
+            return false;
+        }
+        let h = self.words[resolve_word];
+        if (h & 0xffff) != Kind::Resolve as u64 || ((h >> 16) & 0xffff) != 7 {
+            return false;
+        }
+        self.words[resolve_word + 6] |= 2;
+        true
     }
 
     pub(crate) fn end_pass(&mut self) {
@@ -1486,5 +1546,30 @@ mod tests {
         let handles33: Vec<Handle> = (1..=33).collect();
         s3.barrier_resources(Stream::BARRIER_SCOPE_BUF_ONLY_BIT, &handles33);
         assert_eq!(s3.words(), &[Stream::BARRIER_WORD | Stream::BARRIER_SCOPE_BUF_ONLY_BIT]);
+    }
+
+    #[test]
+    fn pass_store_dont_care_and_resolve_discard_patch_words_cleanly() {
+        let mut s = Stream::default();
+        let color_att = Attachment { texture: 42, level: 0, slice: 0, load: 1, store: 0 };
+        let depth_att = Attachment { texture: 43, level: 0, slice: 0, load: 1, store: 0 };
+        let pass_w = s.pass(&[(color_att, [0.0; 4])], Some((depth_att, 1.0)), None, (8, 8), 1, 1);
+        s.end_pass();
+        let after_pass = s.words().len();
+        s.barrier();
+        assert!(s.only_barriers_since(after_pass));
+        assert!(s.set_pass_store_dont_care(pass_w, 0));
+        assert!(s.set_pass_store_dont_care(pass_w, 8));
+        assert!(!s.set_pass_store_dont_care(pass_w, 1), "unbound slot must not patch");
+        assert_eq!((s.words()[pass_w + 1 + 2] >> 8) & 0xff, 1);
+        assert_eq!((s.words()[pass_w + 1 + 42] >> 8) & 0xff, 1);
+
+        let resolve_w = s.resolve(42, 0, 0, 44, 0, 0, 0, false);
+        assert!(!s.only_barriers_since(after_pass), "resolve breaks barrier-only span");
+        let after_resolve = s.words().len();
+        s.barrier();
+        assert!(s.only_barriers_since(after_resolve));
+        assert!(s.set_resolve_discard_src(resolve_w));
+        assert_eq!(s.words()[resolve_w + 6] & 2, 2);
     }
 }

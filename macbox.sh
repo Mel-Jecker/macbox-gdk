@@ -22,6 +22,7 @@ Usage:
 Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags always override):
   low-ram     <=18 GiB Mac:  Series S, 1280x720, no retina, max tex 128, FG off, tight RAM
   balanced    19–36 GiB Mac: Series S, 1280x720, no retina, max tex 256, FG on
+  1080p       Fullscreen:    Series S, fullscreen capped to 1920x1080 drawable, Direct MSL, FG on, RAM-safe textures
   high        37–48 GiB Mac: Series S, 1600x900, no retina, full textures, FG on
   quality     >48 GiB Mac:   Series X, 1920x1080, no retina, full textures, full render scale, FG on
   bench       Benchmark:     Series S, 1280x720, no retina, max tex 256, FG off, stats=2, log=info
@@ -38,10 +39,11 @@ Display & Upscaling:
                                   --window is then ignored. The title renders at the same
                                   resolution; only upscaling and frame generation output grow
   --retina | --no-retina          Toggle Retina HiDPI backing (MACBOX_METAL_RETINA)
-  --drawable-max <WxH>            Cap Metal drawable pixels while keeping aspect (MACBOX_DRAWABLE_MAX)
+  --drawable-max <WxH>            Cap Metal drawable pixels while keeping aspect (MACBOX_DRAWABLE_MAX; 0 disables)
   --display-mode <WxH[@Hz]>       Override DXGI output mode advertised to title (MACBOX_DISPLAY_MODE)
   --present-metalfx | --no-present-metalfx
                                   Toggle MetalFX Spatial present upscaling (MACBOX_PRESENT_METALFX)
+  --direct-msl | --no-direct-msl  Toggle Direct MSL compute lowering (MACBOX_METAL_DIRECT_MSL)
   --fg | --no-fg                  Toggle MetalFX Frame Generation (MACBOX_METALFX_FG). It needs
                                   the title's FidelityFX temporal upscaler (depth and motion
                                   vectors); some titles use it only with --console series-s or
@@ -186,6 +188,7 @@ ENV_SPLIT_WRAPS_MB=""
 ENV_PIPELINE_WORKERS=""
 ENV_RT_COMPRESS=""
 ENV_HW_RT=""
+ENV_DIRECT_MSL=""
 ENV_TEXBACK=""
 ENV_SERIAL_COMPUTE=""
 ENV_FAST_IR=""
@@ -260,6 +263,45 @@ apply_preset() {
             preset_val ENV_SPLIT_WRAPS_MB MACBOX_SPLIT_WRAPS_MB "32"
             preset_val ENV_RENDER_SCALE MACBOX_RENDER_SCALE "0.75"
             ;;
+        1080p)
+            # RAM-safe 1080p fullscreen preset: caps the Metal drawable at 1920x1080
+            # (CoreAnimation hardware-scales to 4K/5K panels at 0 ms GPU cost), enables
+            # Direct MSL compute lowering, keeps Series S memory footprint, and scales
+            # texture caps / FG to host RAM so 16-24 GiB Macs stay out of swap.
+            CONSOLE="series-s"
+            preset_val ENV_FULLSCREEN MACBOX_FULLSCREEN "1"
+            preset_val ENV_DRAWABLE_MAX MACBOX_DRAWABLE_MAX "1920x1080"
+            preset_val ENV_DISPLAY_MODE MACBOX_DISPLAY_MODE "1920x1080@60"
+            preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
+            preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
+            preset_val ENV_DIRECT_MSL MACBOX_METAL_DIRECT_MSL "1"
+            if [ "$DETECTED_GIB" -gt 0 ] && [ "$DETECTED_GIB" -le 18 ]; then
+                preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "128"
+                preset_val ENV_FG MACBOX_METALFX_FG "0"
+                preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "0"
+                preset_val ENV_SPILL_SHADERS MACBOX_SPILL_SHADERS "1"
+                preset_val ENV_LAZY_CPU_WRAPS MACBOX_METAL_LAZY_CPU_WRAPS "1"
+                preset_val ENV_COLD_UNRESIDENT MACBOX_COLD_UNRESIDENT "1"
+                preset_val ENV_MLOCK_XMEM MACBOX_MLOCK_XMEM "0"
+                preset_val ENV_TIGHT_HEAPS MACBOX_TIGHT_HEAPS "1"
+                preset_val ENV_TEX_UNUSED_MB MACBOX_TEXTURE_UNUSED_MB "32"
+                preset_val ENV_DSTORAGE_WORKERS MACBOX_DSTORAGE_WORKERS "3"
+                preset_val ENV_PIPELINE_WORKERS MACBOX_PIPELINE_WORKERS "3"
+            elif [ "$DETECTED_GIB" -gt 0 ] && [ "$DETECTED_GIB" -le 28 ]; then
+                preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "256"
+                preset_val ENV_FG MACBOX_METALFX_FG "1"
+                preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "1"
+                preset_val ENV_PAIRED_MAX_VGPRS MACBOX_PAIRED_MAX_VGPRS "36"
+            else
+                preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "512"
+                preset_val ENV_FG MACBOX_METALFX_FG "1"
+                preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "1"
+                preset_val ENV_PAIRED_MAX_VGPRS MACBOX_PAIRED_MAX_VGPRS "36"
+            fi
+            preset_val ENV_SPLIT_WRAPS_MB MACBOX_SPLIT_WRAPS_MB "32"
+            preset_val ENV_RENDER_SCALE MACBOX_RENDER_SCALE "0.67"
+            ;;
         high)
             # Between balanced and quality: keeps balanced's Series S profile
             # and FG settings (FG keeps running there) with quality's full
@@ -302,19 +344,17 @@ apply_preset() {
             preset_val ENV_LOG MACBOX_LOG "info"
             ;;
         *)
-            echo "macbox: unknown preset '$1' (expected: low-ram, balanced, high, quality, bench)" >&2
+            echo "macbox: unknown preset '$1' (expected: low-ram, balanced, 1080p, high, quality, bench)" >&2
             exit 1
             ;;
     esac
 }
 
-DETECTED_GIB=0
-DETECTED_CHIP=""
+MEM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+case "$MEM_BYTES" in ''|*[!0-9]*) MEM_BYTES=0 ;; esac
+DETECTED_GIB=$((MEM_BYTES / 1073741824))
+DETECTED_CHIP="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
 detect_preset() {
-    MEM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
-    case "$MEM_BYTES" in ''|*[!0-9]*) MEM_BYTES=0 ;; esac
-    DETECTED_GIB=$((MEM_BYTES / 1073741824))
-    DETECTED_CHIP="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
     IS_HIGH_TIER=0
     case "$DETECTED_CHIP" in
         *Pro*|*Max*|*Ultra*) IS_HIGH_TIER=1 ;;
@@ -412,6 +452,10 @@ while [ $# -gt 0 ]; do
             ENV_PRESENT_METALFX="1"; shift ;;
         --no-present-metalfx)
             ENV_PRESENT_METALFX="0"; shift ;;
+        --direct-msl)
+            ENV_DIRECT_MSL="1"; shift ;;
+        --no-direct-msl)
+            ENV_DIRECT_MSL="0"; shift ;;
         --fg)
             ENV_FG="1"; shift ;;
         --no-fg)
@@ -554,14 +598,24 @@ if [ "$DRY_RUN" -eq 0 ] && [ -f "$TARGET_EXE" ]; then
     printf '%s\n' "$TARGET_EXE" > "$LAST_TITLE_FILE" 2>/dev/null || true
 fi
 
+if [ "$ENV_FULLSCREEN" = "1" ] && [ -z "$ENV_DRAWABLE_MAX" ] && [ -z "${MACBOX_DRAWABLE_MAX:-}" ] && [ "$ENV_RETINA" != "1" ] && [ "$DETECTED_GIB" -gt 0 ] && [ "$DETECTED_GIB" -le 28 ]; then
+    # On <=24 GiB Macs driving 4K/5K panels, cap fullscreen drawables at 1080p by
+    # default (CoreAnimation scales at scanout for 0 ms GPU cost); pass
+    # --drawable-max 0 or --retina to override.
+    ENV_DRAWABLE_MAX="1920x1080"
+fi
+
 if [ "$AUTO_PRESET" -eq 1 ]; then
     if [ -n "$DETECTED_CHIP" ]; then
-        echo "macbox: detected ${DETECTED_CHIP} (${DETECTED_GIB} GiB) -> auto preset '$PRESET' (override with --preset low-ram|balanced|high|quality|bench)"
+        echo "macbox: detected ${DETECTED_CHIP} (${DETECTED_GIB} GiB) -> auto preset '$PRESET' (override with --preset low-ram|balanced|1080p|high|quality|bench)"
     else
-        echo "macbox: detected ${DETECTED_GIB} GiB Mac -> auto preset '$PRESET' (override with --preset low-ram|balanced|high|quality|bench)"
+        echo "macbox: detected ${DETECTED_GIB} GiB Mac -> auto preset '$PRESET' (override with --preset low-ram|balanced|1080p|high|quality|bench)"
     fi
 else
     echo "macbox: using preset '$PRESET'"
+fi
+if [ "$DETECTED_GIB" -gt 0 ] && [ "$DETECTED_GIB" -le 28 ] && [ "$ENV_MAX_TEX_DIM" = "0" ]; then
+    echo "macbox: warning: uncapped textures (--max-tex-dim 0) on a ${DETECTED_GIB} GiB Mac can trigger VM swap thrashing; try --preset 1080p or --max-tex-dim 256" >&2
 fi
 echo "macbox: controls: click window to capture mouse, F8 to release, WASD move, Space jump, Shift sprint"
 
@@ -601,6 +655,7 @@ export_if_set MACBOX_SPLIT_WRAPS_MB "$ENV_SPLIT_WRAPS_MB"
 export_if_set MACBOX_PIPELINE_WORKERS "$ENV_PIPELINE_WORKERS"
 export_if_set MACBOX_METAL_RT_COMPRESS "$ENV_RT_COMPRESS"
 export_if_set MACBOX_METAL_HW_RT "$ENV_HW_RT"
+export_if_set MACBOX_METAL_DIRECT_MSL "$ENV_DIRECT_MSL"
 export_if_set MACBOX_TEXTURE_BACK "$ENV_TEXBACK"
 export_if_set MACBOX_METAL_SERIAL_COMPUTE "$ENV_SERIAL_COMPUTE"
 export_if_set MACBOX_METAL_FAST_IR "$ENV_FAST_IR"

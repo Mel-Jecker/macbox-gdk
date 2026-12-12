@@ -114,6 +114,8 @@ static NTSTATUS submit(void *p)
         int detile_jobs_used_n = 0;
         u64 detile_done_serial = 0;
         int detile_done_loaded = 0;
+        u64 fused_resolves[9];
+        int n_fused_resolves = 0;
 #define DBG_MARK(st, pos, knd, ln) do { \
             dbg_step = (st); dbg_at = (pos); dbg_kind = (knd); dbg_len = (ln); \
             a->bad = (pos); \
@@ -1739,6 +1741,90 @@ static NTSTATUS submit(void *p)
                 pass.renderTargetHeight = o[49];
                 pass.defaultRasterSampleCount = o[50] ? o[50] : 1;
                 if (o[51] > 1) pass.renderTargetArrayLength = o[51];
+                // Fuse immediately following K_RESOLVE(s) of this pass's MSAA targets
+                // directly into on-chip TBDR tile resolve (avoiding a 4x DRAM re-read
+                // and, when K_RESOLVE_DISCARD_SRC is set, avoiding 4x DRAM writeback).
+                if (o[51] <= 1) {
+                    int has_msaa_att = 0;
+                    for (int ci = 0; ci < 8; ci++) {
+                        if (o[5 * ci] && ((id<MTLTexture>)OBJ(o[5 * ci])).sampleCount > 1) {
+                            has_msaa_att = 1; break;
+                        }
+                    }
+                    if (!has_msaa_att && dp[0] && ((id<MTLTexture>)OBJ(dp[0])).sampleCount > 1) {
+                        has_msaa_att = 1;
+                    }
+                    if (has_msaa_att) {
+                        u64 scan = at + len;
+                        int found_end = 0;
+                        while (scan < a->words) {
+                            u64 sh = w[scan], sl = (sh >> 16) & 0xffff, sk = sh & 0xffff;
+                            if (!sl || scan + sl > a->words || sk == K_PASS) break;
+                            if (sk == K_END_PASS) { scan += sl; found_end = 1; break; }
+                            scan += sl;
+                        }
+                        if (found_end) {
+                            n_fused_resolves = 0;
+                            while (scan < a->words && n_fused_resolves < 9) {
+                                u64 rh = w[scan], rl = (rh >> 16) & 0xffff, rk = rh & 0xffff;
+                                if (!rl || scan + rl > a->words) break;
+                                if (rk == K_BARRIER) { scan += rl; continue; }
+                                if (rk != K_RESOLVE || rl != 7) break;
+                                const u64 *ro = w + scan + 1;
+                                if (!ro[0] || !ro[2]) break;
+                                __unsafe_unretained id<MTLTexture> rsrc = OBJ(ro[0]);
+                                __unsafe_unretained id<MTLTexture> rdst = OBJ(ro[2]);
+                                NSUInteger rslvl = (NSUInteger)(ro[1] & 0xffff), rsslc = (NSUInteger)((ro[1] >> 16) & 0xffff);
+                                NSUInteger rdlvl = (NSUInteger)(ro[3] & 0xffff), rdslc = (NSUInteger)((ro[3] >> 16) & 0xffff);
+                                if (rsrc.sampleCount <= 1 || rdst.sampleCount != 1
+                                    || !(rdst.usage & MTLTextureUsageRenderTarget)
+                                    || rsrc.textureType == MTLTextureType3D || rdst.textureType == MTLTextureType3D
+                                    || rslvl >= rsrc.mipmapLevelCount || rsslc >= rsrc.arrayLength
+                                    || rdlvl >= rdst.mipmapLevelCount || rdslc >= rdst.arrayLength) break;
+                                MTLPixelFormat rfmt = ro[4] ? (MTLPixelFormat)ro[4] : rsrc.pixelFormat;
+                                if (rfmt != rsrc.pixelFormat || rdst.pixelFormat != rfmt) break;
+                                NSUInteger rsw = rsrc.width >> rslvl; if (!rsw) rsw = 1;
+                                NSUInteger rsh = rsrc.height >> rslvl; if (!rsh) rsh = 1;
+                                NSUInteger rdw = rdst.width >> rdlvl; if (!rdw) rdw = 1;
+                                NSUInteger rdh = rdst.height >> rdlvl; if (!rdh) rdh = 1;
+                                if (rsw != rdw || rsh != rdh) break;
+                                int discard_src = (ro[5] & 2) != 0;
+                                int matched = 0;
+                                if (ro[5] & 1) {
+                                    if (dp[0] == ro[0] && (dp[1] & 0xffff) == rslvl && ((dp[1] >> 16) & 0xffff) == rsslc
+                                        && pass.depthAttachment.resolveTexture == nil) {
+                                        pass.depthAttachment.resolveTexture = rdst;
+                                        pass.depthAttachment.resolveLevel = rdlvl;
+                                        pass.depthAttachment.resolveSlice = rdslc;
+                                        pass.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
+                                        pass.depthAttachment.storeAction = (discard_src || pass.depthAttachment.storeAction == MTLStoreActionDontCare)
+                                            ? MTLStoreActionMultisampleResolve
+                                            : MTLStoreActionStoreAndMultisampleResolve;
+                                        matched = 1;
+                                    }
+                                } else {
+                                    for (int ci = 0; ci < 8; ci++) {
+                                        const u64 *cc = o + 5 * ci;
+                                        if (cc[0] == ro[0] && (cc[1] & 0xffff) == rslvl && ((cc[1] >> 16) & 0xffff) == rsslc
+                                            && pass.colorAttachments[ci].resolveTexture == nil) {
+                                            pass.colorAttachments[ci].resolveTexture = rdst;
+                                            pass.colorAttachments[ci].resolveLevel = rdlvl;
+                                            pass.colorAttachments[ci].resolveSlice = rdslc;
+                                            pass.colorAttachments[ci].storeAction = (discard_src || pass.colorAttachments[ci].storeAction == MTLStoreActionDontCare)
+                                                ? MTLStoreActionMultisampleResolve
+                                                : MTLStoreActionStoreAndMultisampleResolve;
+                                            matched = 1;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!matched) break;
+                                fused_resolves[n_fused_resolves++] = scan;
+                                scan += rl;
+                            }
+                        }
+                    }
+                }
                 if (gprof_sb && gprof_nsamp + 4 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) {
                     pass.sampleBufferAttachments[0].sampleBuffer = gprof_sb;
                     pass.sampleBufferAttachments[0].startOfVertexSampleIndex = (NSUInteger)gprof_nsamp;
@@ -3327,6 +3413,11 @@ static NTSTATUS submit(void *p)
             }
             case K_RESOLVE: {
                 if (len != 7) { ok = 0; break; }
+                int already_fused = 0;
+                for (int fi = 0; fi < n_fused_resolves; fi++) {
+                    if (fused_resolves[fi] == at) { already_fused = 1; break; }
+                }
+                if (already_fused) break;
                 if (!o[0] || !o[2]) break;
                 END_COMPUTE
                 END_BLIT
@@ -3426,6 +3517,9 @@ static NTSTATUS submit(void *p)
                     target_lvl = 0;
                     target_slc = 0;
                 }
+                MTLStoreAction rstore = (o[5] & 2)
+                    ? MTLStoreActionMultisampleResolve
+                    : MTLStoreActionStoreAndMultisampleResolve;
                 MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
                 if (o[5] & 1) {
                     rpd.depthAttachment.texture = src_v;
@@ -3436,7 +3530,7 @@ static NTSTATUS submit(void *p)
                     rpd.depthAttachment.resolveLevel = target_lvl;
                     rpd.depthAttachment.resolveSlice = target_slc;
                     rpd.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
-                    rpd.depthAttachment.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+                    rpd.depthAttachment.storeAction = rstore;
                 } else {
                     rpd.colorAttachments[0].texture = src_v;
                     rpd.colorAttachments[0].level = slvl;
@@ -3445,7 +3539,7 @@ static NTSTATUS submit(void *p)
                     rpd.colorAttachments[0].resolveTexture = target_dst;
                     rpd.colorAttachments[0].resolveLevel = target_lvl;
                     rpd.colorAttachments[0].resolveSlice = target_slc;
-                    rpd.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+                    rpd.colorAttachments[0].storeAction = rstore;
                 }
                 if (gprof_sb && gprof_nsamp + 4 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) {
                     rpd.sampleBufferAttachments[0].sampleBuffer = gprof_sb;
