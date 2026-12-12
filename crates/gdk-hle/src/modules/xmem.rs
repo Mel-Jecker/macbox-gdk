@@ -591,6 +591,22 @@ struct Physical {
     map_stats: Option<map_stats::MapStats>,
 }
 
+/// Partial unmaps that preserved a wait for outstanding Metal work.
+pub(super) static PROTECTED_SPLITS: AtomicUsize = AtomicUsize::new(0);
+
+/// Metal retires the whole view, even when only its middle is unmapped.
+/// The left and right fragments get fresh wraps with no record of the old
+/// GPU work. Keep its wait on the backing pages until each is safe to reuse.
+fn protect_retired_view(physical: &mut Physical, slice: &Slice, size: usize, serial: u64) {
+    for k in 0..size / PAGE {
+        physical
+            .unmapped_until
+            .entry(slice.key(k))
+            .and_modify(|s| *s = (*s).max(serial))
+            .or_insert(serial);
+    }
+}
+
 /// Highest Metal serial that must finish before any of `keys` can be reused.
 /// The marker is deliberately only observed here; callers that have to wait
 /// outside `PHYSICAL` must keep it visible until the wait has completed so a
@@ -1821,7 +1837,6 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
     if len == 0 {
         return 0;
     }
-    let mut max_wait_serial = 0u64;
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
@@ -1846,29 +1861,28 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
         }
     }
     let batch_wait_serial = gdk_gpu::metal_memory_unmapping_physical_batch(&metal_ranges);
-    if let Some(serial) = batch_wait_serial {
-        max_wait_serial = max_wait_serial.max(serial);
-    }
     let mut direct_remapped: Vec<(usize, usize)> = Vec::new();
     for (at, size, slice) in views {
+        if slice.section.metal.is_some() {
+            if let Some(serial) = batch_wait_serial {
+                if at < base || at + size > end {
+                    PROTECTED_SPLITS.fetch_add(1, Ordering::Relaxed);
+                }
+                protect_retired_view(physical, &slice, size, serial);
+            }
+        } else {
+            gdk_gpu::metal_memory_unmapping(at, size);
+        }
         if let Some(metal) = &slice.section.metal
             && in_direct_reservation(at, size)
         {
             let lo = at.max(base);
             let hi = (at + size).min(end);
-            let wait_serial = batch_wait_serial;
             gdk_gpu::physical_unmapped(at);
             let (counting, mut twice) = (gdk_gpu::physical_counts(), [0; 2]);
             for page in (lo..hi).step_by(PAGE) {
                 let k = (page - at) / PAGE;
                 let key = slice.key(k);
-                if let Some(serial) = wait_serial {
-                    physical
-                        .unmapped_until
-                        .entry(key)
-                        .and_modify(|s| *s = (*s).max(serial))
-                        .or_insert(serial);
-                }
                 if let Some(addresses) = physical.shown.get_mut(&key) {
                     let before = addresses.len();
                     addresses.retain(|&a| a != page);
@@ -1937,15 +1951,6 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
             }
             continue;
         }
-        let wait_serial = if slice.section.metal.is_some() {
-            batch_wait_serial
-        } else {
-            gdk_gpu::metal_memory_unmapping(at, size);
-            None
-        };
-        if let Some(serial) = wait_serial {
-            max_wait_serial = max_wait_serial.max(serial);
-        }
         gdk_gpu::physical_unmapped(at);
         // mac: stage 2's GPU side (`=gpu`); the remnants are mapped again below.
         if gdk_gpu::physical_gpu_mode() {
@@ -1956,16 +1961,6 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
         for k in 0..size / PAGE {
             let key = slice.key(k);
             let page = at + k * PAGE;
-            if let Some(serial) = wait_serial
-                && page >= base
-                && page < end
-            {
-                physical
-                    .unmapped_until
-                    .entry(key)
-                    .and_modify(|s| *s = (*s).max(serial))
-                    .or_insert(serial);
-            }
             if let Some(addresses) = physical.shown.get_mut(&key) {
                 let before = addresses.len();
                 addresses.retain(|&a| a != page);
@@ -2003,7 +1998,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
     for (lo, hi) in direct_remapped {
         gdk_gpu::title_memory_remapped(lo, hi - lo);
     }
-    max_wait_serial
+    batch_wait_serial.unwrap_or(0)
 }
 
 /// The oldest layout we know; newer titles pass other flag values (Minecraft
@@ -2196,6 +2191,33 @@ mod tests {
         assert_eq!(unmapped_wait_serial(&physical, &keys), 41);
         clear_unmapped_waits(&mut physical, &keys, 41);
         assert_eq!(unmapped_wait_serial(&physical, &keys), 0);
+    }
+
+    #[test]
+    fn splitting_a_view_keeps_both_fragments_protected_from_streaming_writes() {
+        let pages = allocate(5);
+        {
+            let mut physical = physical();
+            let view = physical.pages[&pages[1]].clone();
+            // Retire a three-page view to unmap just its middle page.
+            protect_retired_view(&mut physical, &view, 3 * PAGE, 41);
+            clear_unmapped_waits(&mut physical, &[view.key(1)], 41);
+            // A later removal of a fresh wrap can't shorten the earlier wait.
+            protect_retired_view(&mut physical, &view, PAGE, 37);
+        }
+
+        let waits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = waits.clone();
+        WAIT_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |serial| seen.borrow_mut().push(serial)));
+        });
+        for (i, &page) in pages.iter().enumerate() {
+            assert!(write_physical(&[page], 0, &[42]));
+            assert_eq!(waits.borrow().len(), [0, 1, 1, 2, 2][i]);
+        }
+        WAIT_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(*waits.borrow(), [41, 41]);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
     }
 
     #[test]

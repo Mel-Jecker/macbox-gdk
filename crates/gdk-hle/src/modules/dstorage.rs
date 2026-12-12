@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use gdk_formats::bcpack::{self, Tables};
@@ -166,7 +166,7 @@ extern "system" fn create_status_array(
         iid = iid_text(iid),
         "dstorage: status array"
     );
-    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
+    let entries = (0..capacity).map(|_| AtomicU64::new(S_OK as u64)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
         StatusArray { entries },
@@ -366,7 +366,9 @@ static FILE_VTABLE: Methods<8> = Methods([
 // Status arrays.
 
 struct StatusArray {
-    entries: Box<[AtomicI32]>,
+    /// High word: enqueue generation. Low word: HRESULT. Publishing both in
+    /// one operation prevents a late completion racing a new enqueue.
+    entries: Box<[AtomicU64]>,
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -378,7 +380,7 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     let entries = &unsafe { &*this }.state.entries;
     entries
         .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire) as HRESULT)
 }
 
 /// a console title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -579,6 +581,10 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
+        gdk_loader::set_crash_context(|| {
+            // Do not enter scheduler initialization from the exception handler.
+            SCHEDULER.get().and_then(Option::as_ref).map_or_else(String::new, Scheduler::crash_context)
+        });
         // `MACBOX_DSTORAGE_WORKERS`: more reads in flight for storage
         // with a long wait per read (a network share), else one per core.
         let workers = std::env::var("MACBOX_DSTORAGE_WORKERS")
@@ -603,7 +609,31 @@ fn scheduler() -> Option<&'static Scheduler> {
     Some(scheduler)
 }
 
+/// Completions discarded because another batch owns the status slot.
+static STALE_STATUSES: AtomicU64 = AtomicU64::new(0);
+
 impl Scheduler {
+    fn crash_context(&self) -> String {
+        let stale = STALE_STATUSES.load(Ordering::Relaxed);
+        let splits = super::xmem::PROTECTED_SPLITS.load(Ordering::Relaxed);
+        let Ok(lanes) = self.lanes.try_lock() else {
+            return format!("  dstorage: busy, stale_statuses={stale} protected_splits={splits}");
+        };
+        let mut pending_commands = 0;
+        let mut queued = 0;
+        let mut running = 0;
+        for lane in lanes.lanes.values() {
+            pending_commands += lane.unsubmitted.len() + lane.held.len();
+            queued += lane.reads.len();
+            running += lane.running.len();
+        }
+        drop(lanes);
+        format!(
+            "  dstorage: unsubmitted_commands={pending_commands} queued_reads={queued} running_reads={running} \
+             stale_statuses={stale} protected_splits={splits}"
+        )
+    }
+
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -662,8 +692,10 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let result = execute(&job.request);
         lanes = scheduler.lock();
-        lanes.finish(&job, result);
+        // Read statistics may inspect the file. Publishing completion lets
+        // the caller release it immediately.
         lanes.count(&job, started);
+        lanes.finish(&job, result);
         // Any staging freed by this read is picked up immediately by this
         // worker on the next loop iteration (which then wakes another idle
         // worker if more reads wait).
@@ -962,9 +994,7 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
+            status.complete(first.unwrap_or(S_OK));
         }
     }
 }
@@ -1050,6 +1080,7 @@ enum Command {
 struct Status {
     array: Array,
     index: u32,
+    pending: u64,
 }
 
 impl Drop for Status {
@@ -1059,9 +1090,35 @@ impl Drop for Status {
 }
 
 impl Status {
-    fn entry(&self) -> &AtomicI32 {
-        // SAFETY: we hold a reference; the index was checked when enqueued.
-        &unsafe { &*self.array }.state.entries[self.index as usize]
+    fn begin(array: Array, index: u32) -> Option<Self> {
+        // SAFETY: the caller holds a reference to an array we created.
+        let entry = unsafe { array.as_ref() }?.state.entries.get(index as usize)?;
+        let next = |old: u64| {
+            let generation = (old >> 32).wrapping_add(1);
+            (generation << 32) | u64::from(E_PENDING as u32)
+        };
+        let old = entry
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| Some(next(old)))
+            .unwrap();
+        add_ref_instance(array);
+        Some(Self { array, index, pending: next(old) })
+    }
+
+    fn complete(self, result: HRESULT) {
+        // SAFETY: we hold a reference and checked the index at enqueue.
+        let entry = &unsafe { &*self.array }.state.entries[self.index as usize];
+        let done = (self.pending & !u64::from(u32::MAX)) | u64::from(result as u32);
+        // Only the most recent enqueue owns this slot. An older marker
+        // still consumes its lane's failures, even if its result is stale.
+        if entry
+            .compare_exchange(self.pending, done, Ordering::Release, Ordering::Relaxed)
+            .is_err()
+        {
+            let n = STALE_STATUSES.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(n, index = self.index, "dstorage: ignored stale status completion");
+            }
+        }
     }
 }
 
@@ -1074,17 +1131,11 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
-    // SAFETY: the title passes an array we created (null tolerated).
-    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
+    let Some(status) = Status::begin(array, index) else {
+        tracing::warn!(index, "dstorage: invalid status array or index");
         return;
     };
-    let Some(entry) = entries.get(index as usize) else {
-        tracing::warn!(index, "dstorage: status entry out of range");
-        return;
-    };
-    entry.store(E_PENDING, Ordering::Release);
-    add_ref_instance(array);
-    queue(this, Command::Status(Status { array, index }));
+    queue(this, Command::Status(status));
 }
 
 /// Adds a command to the queue; blocks while the queue is full, and
@@ -1963,9 +2014,6 @@ mod tests {
         l.lanes.insert(0, Lane::new(0, 64));
         l.lanes.insert(1, Lane::new(0, 64));
         let array = status_array(1).cast::<Instance<StatusArray>>();
-        add_ref_instance(array);
-        // SAFETY: an array we created.
-        unsafe { (*array).state.entries[0].store(E_PENDING, Ordering::Release) };
         read(&mut l, 0, ZLIB, 60);
         read(&mut l, 0, ZLIB, 60); // blocks on staging
         read(&mut l, 0, MEMORY_SOURCE | ZLIB, 60); // memory source: 0 staging
@@ -1973,7 +2021,7 @@ mod tests {
             .get_mut(&0)
             .unwrap()
             .unsubmitted
-            .push(Command::Status(Status { array, index: 0 }));
+            .push(Command::Status(Status::begin(array, 0).unwrap()));
         read(&mut l, 1, 0, 16); // raw read on another lane: 0 staging
         l.submit(0);
         l.submit(1);
@@ -2017,19 +2065,12 @@ mod tests {
         let mut l = lanes(STAGING);
         l.lanes.insert(0, Lane::new(0, 64));
         let array = status_array(2).cast::<Instance<StatusArray>>();
-        let status = |index| {
-            add_ref_instance(array);
-            Command::Status(Status { array, index })
-        };
+        let status = |index| Command::Status(Status::begin(array, index).unwrap());
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);
         l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(0));
         read(&mut l, 0, 0, 16);
         l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(1));
-        // SAFETY: an array we created.
-        for entry in unsafe { &(*array).state.entries }.iter() {
-            entry.store(E_PENDING, Ordering::Release);
-        }
         l.submit(0);
         let jobs: Vec<Job> = (0..3).map(|_| l.start().unwrap()).collect();
         // The last read and the first finish; the second then fails.
@@ -2118,6 +2159,60 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    #[test]
+    fn crash_context_never_waits_for_the_faulting_worker() {
+        let scheduler = Scheduler {
+            lanes: Mutex::new(lanes(STAGING)),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+        };
+        let mut l = scheduler.lock();
+        l.lanes.insert(0, Lane::new(0, 64));
+        read(&mut l, 0, 0, 16);
+        read(&mut l, 0, 0, 16);
+        l.submit(0);
+        let _job = l.start().unwrap();
+        read(&mut l, 0, 0, 16);
+        assert!(scheduler.crash_context().contains("busy"));
+        drop(l);
+        assert!(scheduler.crash_context().contains("unsubmitted_commands=1 queued_reads=1 running_reads=1"));
+    }
+
+    #[test]
+    fn an_older_batch_cannot_complete_a_reused_status_slot() {
+        let array = status_array(1);
+        let (old, new) = (new_queue(1), new_queue(1));
+        let source = [42u8];
+        let mut out = [0u8];
+        enqueue_status(old, array, 0);
+        let read = request(MEMORY_SOURCE, out.as_mut_ptr().cast(), 1, source.as_ptr().cast(), 0, 1);
+        enqueue(new, &read);
+        enqueue_status(new, array, 0);
+        // Submitting only the older marker completes it synchronously.
+        void(old, 0x30);
+        let before = result(array, 0);
+        void(new, 0x30);
+        let after = wait(array, 0);
+        void(old, 0x40);
+        void(new, 0x40);
+        assert_eq!(before, E_PENDING);
+        assert_eq!(after, S_OK);
+        assert_eq!(out, source);
+    }
+
+    #[test]
+    fn a_stale_status_cannot_overwrite_a_newer_failure() {
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        let old = Status::begin(array, 0).unwrap();
+        let new = Status::begin(array, 0).unwrap();
+        new.complete(INVALID_DATA);
+        old.complete(S_OK);
+        assert_eq!(result(array.cast(), 0), INVALID_DATA);
+        Status::begin(array, 0).unwrap().complete(S_OK);
+        assert_eq!(result(array.cast(), 0), S_OK);
+        release(array);
     }
 
     #[test]
@@ -2248,8 +2343,7 @@ mod tests {
         let array = status_array(1).cast::<Instance<StatusArray>>();
         read(&mut l, 0, PAGE_DESTINATION, 16);
         read(&mut l, 0, 0, 16);
-        add_ref_instance(array);
-        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status { array, index: 0 }));
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status::begin(array, 0).unwrap()));
         l.submit_as(0, false);
         // Only the plain read starts; the status waits behind the held one.
         let plain = l.start().unwrap();
@@ -2278,12 +2372,7 @@ mod tests {
         l.ordered = ordered;
         l.lanes.insert(0, Lane::new(0, 64));
         let array = status_array(2).cast::<Instance<StatusArray>>();
-        let status = |index| {
-            add_ref_instance(array);
-            // SAFETY: an array we created.
-            unsafe { (*array).state.entries[index as usize].store(E_PENDING, Ordering::Release) };
-            Command::Status(Status { array, index })
-        };
+        let status = |index| Command::Status(Status::begin(array, index).unwrap());
         let results = || (result(array.cast(), 0), result(array.cast(), 1));
         let mut started = Vec::new();
         // Batch 1 submits itself: a page read and status 0 are held, plain

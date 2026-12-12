@@ -48,6 +48,14 @@ pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+static CRASH_CONTEXT: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();
+
+/// Adds a line of runtime context to exception reports. The callback may
+/// run on a faulting thread and must never wait for a lock.
+pub fn set_crash_context(context: fn() -> String) {
+    let _ = CRASH_CONTEXT.set(context);
+}
+
 /// Optional cleanup hook run on fatal crashes, panics, and abrupt process exit.
 static ON_FATAL_EXIT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
@@ -1065,6 +1073,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
+    // Snapshot at first chance too, before a guest handler can drain the queues.
+    if let Some(snapshot) = CRASH_CONTEXT.get() {
+        line(snapshot());
+    }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }

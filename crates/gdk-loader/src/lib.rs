@@ -57,7 +57,7 @@ pub use crash::save_on_crash;
 #[cfg(windows)]
 pub use crash::{
     locate, log_crash, log_crashes_to, nop_clwb_loops, note_title_output, on_fatal_exit,
-    report_crashes, report_unhandled,
+    report_crashes, report_unhandled, set_crash_context,
 };
 #[cfg(windows)]
 pub use patch::patch_code;
