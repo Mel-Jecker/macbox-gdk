@@ -38,6 +38,10 @@ Display & Upscaling:
                                   --window is then ignored. The title renders at the same
                                   resolution; only upscaling and frame generation output grow
   --retina | --no-retina          Toggle Retina HiDPI backing (MACBOX_METAL_RETINA)
+  --drawable-max <WxH>            Cap Metal drawable pixels while keeping aspect (MACBOX_DRAWABLE_MAX)
+  --display-mode <WxH[@Hz]>       Override DXGI output mode advertised to title (MACBOX_DISPLAY_MODE)
+  --present-metalfx | --no-present-metalfx
+                                  Toggle MetalFX Spatial present upscaling (MACBOX_PRESENT_METALFX)
   --fg | --no-fg                  Toggle MetalFX Frame Generation (MACBOX_METALFX_FG)
   --fps-hud | --no-fps-hud        In-window FPS/RAM HUD at launch; ` toggles it (MACBOX_FPS_HUD)
 
@@ -162,6 +166,9 @@ ENV_GPU=""
 ENV_WINDOW=""
 ENV_FULLSCREEN=""
 ENV_RETINA=""
+ENV_DRAWABLE_MAX=""
+ENV_DISPLAY_MODE=""
+ENV_PRESENT_METALFX=""
 ENV_FG=""
 ENV_HUD=""
 ENV_MAX_TEX_DIM=""
@@ -383,6 +390,18 @@ while [ $# -gt 0 ]; do
             ENV_RETINA="1"; shift ;;
         --no-retina)
             ENV_RETINA="0"; shift ;;
+        --drawable-max)
+            require_val "$@"; ENV_DRAWABLE_MAX="$2"; shift 2 ;;
+        --drawable-max=*)
+            ENV_DRAWABLE_MAX="${1#*=}"; shift ;;
+        --display-mode)
+            require_val "$@"; ENV_DISPLAY_MODE="$2"; shift 2 ;;
+        --display-mode=*)
+            ENV_DISPLAY_MODE="${1#*=}"; shift ;;
+        --present-metalfx)
+            ENV_PRESENT_METALFX="1"; shift ;;
+        --no-present-metalfx)
+            ENV_PRESENT_METALFX="0"; shift ;;
         --fg)
             ENV_FG="1"; shift ;;
         --no-fg)
@@ -553,6 +572,9 @@ export_if_set MACBOX_GPU "$ENV_GPU"
 export_if_set MACBOX_WINDOW_MAX "$ENV_WINDOW"
 export_if_set MACBOX_FULLSCREEN "$ENV_FULLSCREEN"
 export_if_set MACBOX_METAL_RETINA "$ENV_RETINA"
+export_if_set MACBOX_DRAWABLE_MAX "$ENV_DRAWABLE_MAX"
+export_if_set MACBOX_DISPLAY_MODE "$ENV_DISPLAY_MODE"
+export_if_set MACBOX_PRESENT_METALFX "$ENV_PRESENT_METALFX"
 export_if_set MACBOX_METALFX_FG "$ENV_FG"
 export_if_set MACBOX_FPS_HUD "$ENV_HUD"
 # The Metal bridge reads MACBOX_METAL_FPS_OVERLAY first, then MACBOX_FPS_HUD; ` (left of 1) or fn+F7 toggles it in game.

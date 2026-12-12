@@ -226,10 +226,59 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The console's mode list: one 4K mode at 60 Hz (a console title looks
-/// for a 120 Hz one to allow 120 Hz frame intervals).
-/// shortcut: fixed mode, not the host display's; report the host's rates if
-/// a title paces by them.
+/// Parse `MACBOX_DISPLAY_MODE` in `WIDTHxHEIGHT` or `WIDTHxHEIGHT@HZ` form.
+/// Refresh rate defaults to 60 Hz when omitted and is bounded to `24..=500`.
+fn parse_display_mode(value: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = value.trim();
+    let (res, hz) = match trimmed.split_once('@') {
+        Some((r, h)) => {
+            let hz: u32 = h.trim().parse().ok()?;
+            if !(24..=500).contains(&hz) {
+                return None;
+            }
+            (r, hz)
+        }
+        None => (trimmed, 60),
+    };
+    let (w, h) = res.split_once(['x', 'X'])?;
+    let width: u32 = w.trim().parse().ok()?;
+    let height: u32 = h.trim().parse().ok()?;
+    ((1..=16384).contains(&width) && (1..=16384).contains(&height)).then_some((width, height, hz))
+}
+
+fn configured_display_mode() -> (u32, u32, u32) {
+    static MODE: std::sync::OnceLock<(u32, u32, u32)> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let Ok(value) = std::env::var("MACBOX_DISPLAY_MODE") else {
+            return (3840, 2160, 60);
+        };
+        if value.trim().is_empty() {
+            return (3840, 2160, 60);
+        }
+        match parse_display_mode(&value) {
+            Some(mode @ (width, height, hz)) => {
+                tracing::info!(
+                    width,
+                    height,
+                    hz,
+                    "DXGI output mode overridden via MACBOX_DISPLAY_MODE"
+                );
+                mode
+            }
+            None => {
+                tracing::warn!(
+                    %value,
+                    "ignoring invalid MACBOX_DISPLAY_MODE; expected WIDTHxHEIGHT[@HZ]"
+                );
+                (3840, 2160, 60)
+            }
+        }
+    })
+}
+
+/// The console's mode list: one mode, defaulting to 4K at 60 Hz (a console
+/// title looks for a 120 Hz one to allow 120 Hz frame intervals). Override
+/// with `MACBOX_DISPLAY_MODE=WIDTHxHEIGHT[@HZ]` (e.g. `1920x1080@120`).
 extern "system" fn modes(
     _: This,
     _format: u32,
@@ -249,10 +298,11 @@ extern "system" fn modes(
         return MORE_DATA;
     }
     *count = 1;
+    let (width, height, hz) = configured_display_mode();
     let mode = Mode {
-        width: 3840,
-        height: 2160,
-        refresh: [60, 1],
+        width,
+        height,
+        refresh: [hz, 1],
         format: 0,
         scanlines: 1, // progressive
         scaling: 0,
@@ -336,5 +386,70 @@ mod tests {
             assert_eq!(enumerate(object, 1, &mut out), NOT_FOUND, "{method}");
             assert!(out.is_null(), "{method} left a stale output pointer");
         }
+    }
+
+    #[test]
+    fn parse_display_mode_accepts_res_and_optional_refresh() {
+        assert_eq!(parse_display_mode("1920x1080"), Some((1920, 1080, 60)));
+        assert_eq!(parse_display_mode("1920X1080@120"), Some((1920, 1080, 120)));
+        assert_eq!(
+            parse_display_mode(" 2560 x 1440 @ 144 "),
+            Some((2560, 1440, 144))
+        );
+        assert_eq!(parse_display_mode("3840x2160@24"), Some((3840, 2160, 24)));
+        assert_eq!(parse_display_mode("1280x720@500"), Some((1280, 720, 500)));
+
+        for bad in [
+            "",
+            "1920",
+            "0x1080",
+            "1920x0",
+            "1920x1080@0",
+            "1920x1080@23",
+            "1920x1080@501",
+            "1920x1080@abc",
+            "1920x1080x2",
+            "20000x1080",
+            "-1920x1080",
+        ] {
+            assert_eq!(parse_display_mode(bad), None, "expected None for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn output_modes_reports_configured_mode() {
+        type GetModes = extern "system" fn(This, u32, u32, *mut u32, *mut Mode) -> HRESULT;
+        let get_modes = slot::<GetModes>(&OUTPUT_OBJECT, 0xa8);
+
+        assert_eq!(
+            get_modes(&OUTPUT_OBJECT, 0, 0, std::ptr::null_mut(), std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+
+        let mut count = 0u32;
+        assert_eq!(
+            get_modes(&OUTPUT_OBJECT, 0, 0, &mut count, std::ptr::null_mut()),
+            S_OK
+        );
+        assert_eq!(count, 1);
+
+        let mut mode = std::mem::MaybeUninit::<Mode>::uninit();
+        count = 0;
+        assert_eq!(
+            get_modes(&OUTPUT_OBJECT, 0, 0, &mut count, mode.as_mut_ptr()),
+            MORE_DATA
+        );
+
+        count = 1;
+        assert_eq!(
+            get_modes(&OUTPUT_OBJECT, 0, 0, &mut count, mode.as_mut_ptr()),
+            S_OK
+        );
+        assert_eq!(count, 1);
+        // SAFETY: written above.
+        let mode = unsafe { mode.assume_init() };
+        let (w, h, hz) = configured_display_mode();
+        assert_eq!((mode.width, mode.height, mode.refresh), (w, h, [hz, 1]));
+        assert_eq!(mode.scanlines, 1);
     }
 }

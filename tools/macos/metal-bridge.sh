@@ -1735,6 +1735,80 @@ static void fg_query_refresh(void)
     atomic_store_explicit(&fg_refresh_ns, ns, memory_order_relaxed);
 }
 
+// Optional cap on CAMetalLayer.drawableSize (`MACBOX_DRAWABLE_MAX=WIDTHxHEIGHT`),
+// preserving the layer's aspect ratio. CoreAnimation hardware-scales the capped
+// drawable to fill the window or fullscreen display.
+static int drawable_max_limit(uint32_t *out_w, uint32_t *out_h)
+{
+    static uint32_t max_w, max_h;
+    static int has_limit;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("MACBOX_DRAWABLE_MAX");
+        if (!v) return;
+        const char *s = v;
+        while (*s == ' ' || *s == '\t') s++;
+        if (*s == '\0') return;
+        if (*s < '0' || *s > '9') {
+            fprintf(stderr, "macbox_metal: ignoring invalid MACBOX_DRAWABLE_MAX=%s (expected WIDTHxHEIGHT)\n", v);
+            return;
+        }
+        char *end = NULL;
+        unsigned long w = strtoul(s, &end, 10);
+        if (end == s || w == 0 || w > 16384) {
+            fprintf(stderr, "macbox_metal: ignoring invalid MACBOX_DRAWABLE_MAX=%s (expected WIDTHxHEIGHT)\n", v);
+            return;
+        }
+        while (*end == ' ' || *end == '\t') end++;
+        if (*end != 'x' && *end != 'X') {
+            fprintf(stderr, "macbox_metal: ignoring invalid MACBOX_DRAWABLE_MAX=%s (expected WIDTHxHEIGHT)\n", v);
+            return;
+        }
+        const char *s2 = end + 1;
+        while (*s2 == ' ' || *s2 == '\t') s2++;
+        if (*s2 < '0' || *s2 > '9') {
+            fprintf(stderr, "macbox_metal: ignoring invalid MACBOX_DRAWABLE_MAX=%s (expected WIDTHxHEIGHT)\n", v);
+            return;
+        }
+        char *end2 = NULL;
+        unsigned long h = strtoul(s2, &end2, 10);
+        if (end2 == s2 || h == 0 || h > 16384) {
+            fprintf(stderr, "macbox_metal: ignoring invalid MACBOX_DRAWABLE_MAX=%s (expected WIDTHxHEIGHT)\n", v);
+            return;
+        }
+        while (*end2 == ' ' || *end2 == '\t') end2++;
+        if (*end2 != '\0') {
+            fprintf(stderr, "macbox_metal: ignoring invalid MACBOX_DRAWABLE_MAX=%s (expected WIDTHxHEIGHT)\n", v);
+            return;
+        }
+        max_w = (uint32_t)w;
+        max_h = (uint32_t)h;
+        has_limit = 1;
+        fprintf(stderr, "macbox_metal: capping drawable size to %ux%u (MACBOX_DRAWABLE_MAX)\n", max_w, max_h);
+    });
+    if (has_limit) {
+        if (out_w) *out_w = max_w;
+        if (out_h) *out_h = max_h;
+    }
+    return has_limit;
+}
+
+static CGSize clamp_drawable_size(CGSize pixels)
+{
+    uint32_t max_w = 0, max_h = 0;
+    if (!drawable_max_limit(&max_w, &max_h)) return pixels;
+    if (pixels.width <= (CGFloat)max_w && pixels.height <= (CGFloat)max_h) return pixels;
+    if (pixels.width < 1.0 || pixels.height < 1.0) return pixels;
+    double scale = fmin((double)max_w / (double)pixels.width, (double)max_h / (double)pixels.height);
+    double w = floor((double)pixels.width * scale + 0.5);
+    double h = floor((double)pixels.height * scale + 0.5);
+    if (w < 1.0) w = 1.0;
+    if (h < 1.0) h = 1.0;
+    if (w > (double)max_w) w = (double)max_w;
+    if (h > (double)max_h) h = (double)max_h;
+    return CGSizeMake((CGFloat)w, (CGFloat)h);
+}
+
 // The layer's size in pixels from its bounds and its window's scale, on the
 // main thread; set as its drawable size when it differs (the window was
 // resized or moved to a screen of another scale).
@@ -1755,7 +1829,7 @@ static CGSize fit_layer(void)
         CGSize points = layer.bounds.size;
         CGFloat scale = window_scale();
         if (layer.contentsScale != scale) layer.contentsScale = scale;
-        CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
+        CGSize pixels = clamp_drawable_size(CGSizeMake(points.width * scale, points.height * scale));
         if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize)) {
             layer.drawableSize = pixels;
             fgp_reset_bias();
@@ -2319,6 +2393,128 @@ static int present_stretch_enabled(void)
         on = (e && strcmp(e, "1") == 0) ? 1 : 0;
     });
     return on;
+}
+
+static int present_metalfx_enabled(void)
+{
+    static int on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("MACBOX_PRESENT_METALFX");
+        on = (e && (!strcmp(e, "1") || !strcasecmp(e, "spatial") || !strcasecmp(e, "on") || !strcasecmp(e, "true"))) ? 1 : 0;
+    });
+    return on;
+}
+
+struct present_mfx_state {
+    id<MTLFXSpatialScaler> scaler;
+    id<MTLTexture> out_tex;
+    MTLPixelFormat in_fmt;
+    MTLPixelFormat out_fmt;
+    MTLFXSpatialScalerColorProcessingMode mode;
+    NSUInteger in_w, in_h, out_w, out_h;
+    int failed;
+};
+
+static struct present_mfx_state pres_mfx_sync;
+static struct present_mfx_state pres_mfx_interp;
+static struct present_mfx_state pres_mfx_ap[2];
+
+// Optional MetalFX spatial upscale pass during presentation (`MACBOX_PRESENT_METALFX=1`).
+// Activates only when `src` is strictly smaller than the fitted destination viewport
+// `(dst_w, dst_h)` and falls back silently to `src` if unsupported.
+static id<MTLTexture> present_mfx_upscale(
+    struct present_mfx_state *st,
+    id<MTLCommandBuffer> cb,
+    id<MTLTexture> src,
+    NSUInteger dst_w,
+    NSUInteger dst_h,
+    id<MTLFence> wait_fence)
+{
+    if (!present_metalfx_enabled() || !st || !device || !cb || !src) return src;
+    if (src.textureType != MTLTextureType2D) return src;
+    NSUInteger in_w = src.width, in_h = src.height;
+    if (in_w == 0 || in_h == 0 || dst_w == 0 || dst_h == 0) return src;
+    if (dst_w < in_w || dst_h < in_h || (dst_w == in_w && dst_h == in_h)) return src;
+    if (![MTLFXSpatialScalerDescriptor supportsDevice:device]) return src;
+
+    MTLPixelFormat in_fmt = src.pixelFormat;
+    MTLPixelFormat out_fmt = MTLPixelFormatBGRA8Unorm;
+    MTLFXSpatialScalerColorProcessingMode mode = MTLFXSpatialScalerColorProcessingModePerceptual;
+    switch (in_fmt) {
+    case MTLPixelFormatRGBA16Float:
+    case MTLPixelFormatRGBA32Float:
+    case MTLPixelFormatRG11B10Float:
+        out_fmt = MTLPixelFormatRGBA16Float;
+        mode = MTLFXSpatialScalerColorProcessingModeHDR;
+        break;
+    case MTLPixelFormatBGRA8Unorm_sRGB:
+    case MTLPixelFormatRGBA8Unorm_sRGB:
+        out_fmt = MTLPixelFormatBGRA8Unorm_sRGB;
+        mode = MTLFXSpatialScalerColorProcessingModePerceptual;
+        break;
+    default:
+        break;
+    }
+
+    if (st->in_fmt != in_fmt || st->out_fmt != out_fmt || st->mode != mode
+        || st->in_w != in_w || st->in_h != in_h || st->out_w != dst_w || st->out_h != dst_h) {
+        st->scaler = nil;
+        st->out_tex = nil;
+        st->in_fmt = in_fmt;
+        st->out_fmt = out_fmt;
+        st->mode = mode;
+        st->in_w = in_w;
+        st->in_h = in_h;
+        st->out_w = dst_w;
+        st->out_h = dst_h;
+        st->failed = 0;
+
+        MTLFXSpatialScalerDescriptor *sd = [MTLFXSpatialScalerDescriptor new];
+        sd.colorTextureFormat = in_fmt;
+        sd.outputTextureFormat = out_fmt;
+        sd.inputWidth = in_w;
+        sd.inputHeight = in_h;
+        sd.outputWidth = dst_w;
+        sd.outputHeight = dst_h;
+        sd.colorProcessingMode = mode;
+        id<MTLFXSpatialScaler> sc = [sd newSpatialScalerWithDevice:device];
+        if (!sc) {
+            st->failed = 1;
+            return src;
+        }
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out_fmt
+                                                                                      width:dst_w height:dst_h mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead | sc.outputTextureUsage;
+        id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+        if (!tex) {
+            st->failed = 1;
+            return src;
+        }
+        st->scaler = sc;
+        st->out_tex = tex;
+        static _Atomic int logged;
+        if (atomic_exchange_explicit(&logged, 1, memory_order_relaxed) == 0) {
+            fprintf(stderr, "macbox_metal: MetalFX spatial present active (%lux%lu -> %lux%lu, fmt=%lu -> %lu)\n",
+                    (unsigned long)in_w, (unsigned long)in_h, (unsigned long)dst_w, (unsigned long)dst_h,
+                    (unsigned long)in_fmt, (unsigned long)out_fmt);
+        }
+    }
+
+    if (st->failed || !st->scaler || !st->out_tex) return src;
+    if ((src.usage & st->scaler.colorTextureUsage) != st->scaler.colorTextureUsage) return src;
+
+    st->scaler.colorTexture = src;
+    st->scaler.outputTexture = st->out_tex;
+    st->scaler.inputContentWidth = in_w;
+    st->scaler.inputContentHeight = in_h;
+    st->scaler.fence = wait_fence;
+    [st->scaler encodeToCommandBuffer:cb];
+    st->scaler.colorTexture = nil;
+    st->scaler.outputTexture = nil;
+    st->scaler.fence = nil;
+    return st->out_tex;
 }
 
 static uint8_t hud_char_code(char ch)
@@ -3651,13 +3847,15 @@ static void *ap_worker_main(void *unused)
                 }
                 id<MTLCommandBuffer> cb1 = [ap_queue commandBuffer];
                 [cb1 encodeWaitForEvent:ap_ready_ev value:job.ready_val];
+                id<MTLTexture> isrc = present_mfx_upscale(
+                    &pres_mfx_ap[0], cb1, job.out_c, (NSUInteger)ivp.width, (NSUInteger)ivp.height, nil);
                 id<MTLRenderCommandEncoder> ienc = [cb1 renderCommandEncoderWithDescriptor:ipass];
                 if (iletterboxed) {
                     [ienc setViewport:ivp];
                     [ienc setScissorRect:isc];
                 }
                 [ienc setRenderPipelineState:job.pipe];
-                [ienc setFragmentTexture:job.out_c atIndex:0];
+                [ienc setFragmentTexture:isrc atIndex:0];
                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 if (job.ov_c && overlay_pipeline) {
                     [ienc setRenderPipelineState:overlay_pipeline];
@@ -3695,13 +3893,15 @@ static void *ap_worker_main(void *unused)
                 }
                 id<MTLCommandBuffer> cb2 = [ap_queue commandBuffer];
                 [cb2 encodeWaitForEvent:ap_ready_ev value:job.ready_val];
+                id<MTLTexture> rsrc = present_mfx_upscale(
+                    &pres_mfx_ap[1], cb2, job.cur_c, (NSUInteger)rvp.width, (NSUInteger)rvp.height, nil);
                 id<MTLRenderCommandEncoder> renc = [cb2 renderCommandEncoderWithDescriptor:rpass];
                 if (rletterboxed) {
                     [renc setViewport:rvp];
                     [renc setScissorRect:rsc];
                 }
                 [renc setRenderPipelineState:job.pipe];
-                [renc setFragmentTexture:job.cur_c atIndex:0];
+                [renc setFragmentTexture:rsrc atIndex:0];
                 [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 if (job.ov_c && overlay_pipeline) {
                     [renc setRenderPipelineState:overlay_pipeline];
@@ -4248,6 +4448,8 @@ static NTSTATUS present(void *p)
                                 } else {
                                     ipass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                                 }
+                                id<MTLTexture> isrc = present_mfx_upscale(
+                                    &pres_mfx_interp, cb_interp, out_c, (NSUInteger)ivp.width, (NSUInteger)ivp.height, fence);
                                 id<MTLRenderCommandEncoder> ienc = [cb_interp renderCommandEncoderWithDescriptor:ipass];
                                 if (error_info_level() > 0) ienc.label = @"fg-present";
                                 [ienc waitForFence:fence beforeStages:MTLRenderStageFragment];
@@ -4256,7 +4458,7 @@ static NTSTATUS present(void *p)
                                     [ienc setScissorRect:isc];
                                 }
                                 [ienc setRenderPipelineState:pipeline];
-                                [ienc setFragmentTexture:out_c atIndex:0];
+                                [ienc setFragmentTexture:isrc atIndex:0];
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 if (a->overlay && overlay_pipeline) {
                                     [ienc setRenderPipelineState:overlay_pipeline];
@@ -4352,6 +4554,9 @@ static NTSTATUS present(void *p)
             [sblit endEncoding];
             pres_fence_armed = 1;
         }
+        id<MTLTexture> psrc = (pipeline && present_src)
+            ? present_mfx_upscale(&pres_mfx_sync, commands, present_src, (NSUInteger)vp.width, (NSUInteger)vp.height, nil)
+            : present_src;
         id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (error_info_level() > 0) encoder.label = @"present-render";
         // Cross-CB ordering is handled by `queue_order_event`; only wait on the
@@ -4363,7 +4568,7 @@ static NTSTATUS present(void *p)
         }
         if (pipeline) {
             [encoder setRenderPipelineState:pipeline];
-            [encoder setFragmentTexture:present_src atIndex:0];
+            [encoder setFragmentTexture:psrc atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             if (a->overlay && overlay_pipeline) {
                 [encoder setRenderPipelineState:overlay_pipeline];

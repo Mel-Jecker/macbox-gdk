@@ -216,6 +216,9 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_GPU` | `metal`, `d3d12` | `metal` | Select native Metal backend (`metal`) or D3DMetal (`d3d12`). |
 | `MACBOX_WINDOW_MAX` | `WxH` | preset | Cap window dimensions (e.g. `1280x720`, `1920x1080`). |
 | `MACBOX_METAL_RETINA` | `0`, `1` | preset | `1` uses 2× Retina backing scale; `0` uses 1× scale. |
+| `MACBOX_DRAWABLE_MAX` | `WxH` | unset | Cap `CAMetalLayer.drawableSize` (e.g. `1920x1080`) while preserving aspect ratio; CoreAnimation hardware-scales to fill windowed or `--fullscreen` displays. |
+| `MACBOX_DISPLAY_MODE` | `WxH[@Hz]` | `3840x2160@60` | Override the DXGI output display mode advertised to the title (e.g. `1920x1080` or `1920x1080@120`). |
+| `MACBOX_PRESENT_METALFX` | `0`, `1`, `spatial` | `0` | Use `MTLFXSpatialScaler` during final presentation when upscaling a smaller backbuffer to a larger drawable viewport. |
 | `MACBOX_METAL_STRETCH` | `0`, `1` | `0` | `1` stretches presentation to fill window instead of aspect-preserving letterboxing. |
 | `MACBOX_FIDELITYFX_METALFX` | `temporal`, `spatial`, `bilinear`, `0` | `temporal` | Native MetalFX upscaler replacement for console FSR/FidelityFX. |
 | `MACBOX_METALFX_FG` | `0`, `1` | preset | MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 15+). |
