@@ -1337,26 +1337,41 @@ struct Scratch {
     len: usize,
 }
 
-/// Bytes the pool of [`Scratch`] buffers keeps between requests.
-const SCRATCH_KEPT: usize = 32 << 20;
+/// Bytes the pool of [`Scratch`] buffers keeps between requests: 64 MiB on
+/// normal systems so 6–8 concurrent streaming workers do not thrash allocations,
+/// or 16 MiB when `MACBOX_TIGHT_HEAPS=1`.
+fn scratch_kept_bytes() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        if std::env::var_os("MACBOX_TIGHT_HEAPS").is_some_and(|v| v == "1") {
+            16 << 20
+        } else {
+            64 << 20
+        }
+    })
+}
 
 static SCRATCH: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
 impl Scratch {
     /// `len` bytes, of whatever an earlier request left in them: the
-    /// smallest kept buffer that is large enough, or a new one.
+    /// smallest kept buffer with enough capacity (extending in place without
+    /// reallocating when `len > buf.len()`), or a fresh allocation.
     fn new(len: usize) -> Scratch {
         let mut pool = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
         let fit = (0..pool.len())
-            .filter(|&i| pool[i].len() >= len)
-            .min_by_key(|&i| pool[i].len());
-        let buffer = match fit {
+            .filter(|&i| pool[i].capacity() >= len)
+            .min_by_key(|&i| (pool[i].len() < len, pool[i].capacity()));
+        let mut buffer = match fit {
             Some(i) => pool.swap_remove(i),
             None => {
                 drop(pool);
                 vec![0; len]
             }
         };
+        if buffer.len() < len {
+            buffer.resize(len, 0);
+        }
         Scratch { buffer, len }
     }
 }
@@ -1376,20 +1391,21 @@ impl std::ops::DerefMut for Scratch {
 
 impl Drop for Scratch {
     /// Returns the buffer to the pool, dropping the smallest kept buffers
-    /// while the pool holds more than [`SCRATCH_KEPT`] bytes.
+    /// while the pool holds more than [`scratch_kept_bytes`].
     fn drop(&mut self) {
         let buffer = std::mem::take(&mut self.buffer);
-        if buffer.len() > SCRATCH_KEPT {
+        let cap_limit = scratch_kept_bytes();
+        if buffer.capacity() > cap_limit {
             return;
         }
         let mut pool = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
         pool.push(buffer);
-        let mut kept: usize = pool.iter().map(Vec::len).sum();
-        while kept > SCRATCH_KEPT {
-            let Some(smallest) = (0..pool.len()).min_by_key(|&i| pool[i].len()) else {
+        let mut kept: usize = pool.iter().map(Vec::capacity).sum();
+        while kept > cap_limit {
+            let Some(smallest) = (0..pool.len()).min_by_key(|&i| pool[i].capacity()) else {
                 break;
             };
-            kept -= pool.swap_remove(smallest).len();
+            kept -= pool.swap_remove(smallest).capacity();
         }
     }
 }
@@ -1474,23 +1490,49 @@ fn into_destination(
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let count = (offset + len).div_ceil(PAGE);
-    // The title's page list, copied: the title may still be filling it
-    // (below), so each attempt is judged by the list it wrote through, not
-    // by a later read of it.
-    let list = || {
+    // Keep up to 64 page numbers (4 MiB) on the stack so normal streaming
+    // requests avoid per-request heap allocation when copying the page list.
+    const STACK_PAGES: usize = 64;
+    let mut stack_pages = [0usize; STACK_PAGES];
+    let mut heap_pages = Vec::new();
+    let copy_pages = |stack: &mut [usize; STACK_PAGES], heap: &mut Vec<usize>| {
         // SAFETY: the title passes a page number per 64 KiB of destination,
         // which holds at least `len` bytes from `offset`.
-        unsafe { std::slice::from_raw_parts(request.destination.cast::<usize>(), count) }.to_vec()
+        let src = unsafe { std::slice::from_raw_parts(request.destination.cast::<usize>(), count) };
+        if count <= STACK_PAGES {
+            stack[..count].copy_from_slice(src);
+        } else {
+            heap.clear();
+            heap.extend_from_slice(src);
+        }
     };
+    copy_pages(&mut stack_pages, &mut heap_pages);
+    fn pages_slice<'a>(
+        stack: &'a [usize; STACK_PAGES],
+        heap: &'a [usize],
+        count: usize,
+    ) -> &'a [usize] {
+        if count <= STACK_PAGES {
+            &stack[..count]
+        } else {
+            heap
+        }
+    }
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(&list(), offset, len) {
+    if let Some(mut window) =
+        super::xmem::page_window(pages_slice(&stack_pages, &heap_pages, count), offset, len)
+    {
         return fill(window.bytes()).map(drop);
     }
     let mut data = Scratch::new(len);
     let n = fill(&mut data)?;
-    let mut pages = list();
-    if super::xmem::write_physical(&pages, offset, &data[..n]) {
+    copy_pages(&mut stack_pages, &mut heap_pages);
+    if super::xmem::write_physical(
+        pages_slice(&stack_pages, &heap_pages, count),
+        offset,
+        &data[..n],
+    ) {
         return Ok(());
     }
     // Page number 0 is no page (numbers start at 0x10_0000): a list naming
@@ -1500,11 +1542,12 @@ fn into_destination(
     // milliseconds before failing: the title never looks at a request's
     // result, so a failed one is a model or texture left unwritten.
     let mut rereads = 0;
-    while pages.contains(&0) && rereads < LATE_LIST_TRIES {
+    while pages_slice(&stack_pages, &heap_pages, count).contains(&0) && rereads < LATE_LIST_TRIES {
         rereads += 1;
         std::thread::sleep(std::time::Duration::from_millis(1));
-        pages = list();
-        if !pages.contains(&0) && super::xmem::write_physical(&pages, offset, &data[..n]) {
+        copy_pages(&mut stack_pages, &mut heap_pages);
+        let pages = pages_slice(&stack_pages, &heap_pages, count);
+        if !pages.contains(&0) && super::xmem::write_physical(pages, offset, &data[..n]) {
             let late = LATE_LISTS.fetch_add(1, Ordering::Relaxed) + 1;
             if late.is_power_of_two() {
                 tracing::info!(
@@ -1516,6 +1559,7 @@ fn into_destination(
             return Ok(());
         }
     }
+    let pages = pages_slice(&stack_pages, &heap_pages, count);
     // `still_empty`: the list still named page 0 after the last read;
     // else the pages it names could not be written.
     tracing::warn!(

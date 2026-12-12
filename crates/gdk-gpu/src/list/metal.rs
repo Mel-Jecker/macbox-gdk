@@ -1096,8 +1096,12 @@ impl Recording {
     /// Retroactively patches stored attachments of the immediately preceding
     /// closed render pass to `MTLStoreActionDontCare` when `handle` is
     /// discarded (or a specific subresource is fully cleared) with no
-    /// intervening non-barrier GPU commands.
+    /// intervening non-barrier GPU commands. Opt-in (`MACBOX_METAL_DROP_STORES=1`).
     fn patch_last_pass_store_dont_care(&mut self, handle: Handle, sub: Option<(u16, u16, u32, u32)>) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("MACBOX_METAL_DROP_STORES").is_ok_and(|v| v.trim() == "1")) {
+            return;
+        }
         if self.pass.is_some() || !self.texback_targets.is_empty() {
             return;
         }
@@ -1338,14 +1342,19 @@ impl Recording {
 
     /// Appends every live `MTLTextureTypeTextureBuffer` view overlapping any
     /// buffer `(va, _, len)` in `res` (keeping the `Arc<TypedView>`s alive in
-    /// `self.current.keep_shadows` until GPU completion). Returns `true` when
-    /// at least one overlapping view was found and all fit within
-    /// `Stream::MAX_BARRIER_RESOURCES`, allowing `memoryBarrierWithResources`
-    /// instead of a global `MTLBarrierScopeTextures` stall.
+    /// `self.current.keep_shadows` until GPU completion). Opt-in via
+    /// `MACBOX_METAL_TYPED_VIEW_BARRIERS=1` because views created later during
+    /// `sync_heaps()` are not visible at command-list recording time.
     fn try_append_live_typed_views(
         &mut self,
         res: &mut Vec<(Handle, Option<(u64, u64, u64)>)>,
     ) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| {
+            std::env::var("MACBOX_METAL_TYPED_VIEW_BARRIERS").is_ok_and(|v| v.trim() == "1")
+        }) {
+            return false;
+        }
         if res.is_empty() || res.len() >= Stream::MAX_BARRIER_RESOURCES {
             return false;
         }
@@ -3929,7 +3938,8 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             r.sync_local_dirty_shadows(false);
         }
         let hflags = r.prepare_compute_dispatch(p, &[]);
-        r.current.stream.dispatch_with_flags(p.handle, p.threads, heaps, &args, groups, hflags);
+        let pipe_handle = p.resolve_compute_handle(&args, &arg_fixes);
+        r.current.stream.dispatch_with_flags(pipe_handle, p.threads, heaps, &args, groups, hflags);
         r.current.stream.set_dispatch_cadence(cadence);
         r.current.stream.fix_bytes(&arg_fixes);
         if p.writes_tex_uavs {
@@ -5026,7 +5036,8 @@ impl Recording {
             if crate::drain_before::logging() {
                 crate::drain_before::note_indirect(crate::pipeline::shader_hashes(title_pipe), counted.is_some());
             }
-            let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
+            let pipe_handle = p.resolve_compute_handle(&arguments, &arg_fixes);
+            let what = Indirect::Dispatch { pipeline: pipe_handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect_with_flags(what, at, stride, max, counted, widest, hflags);
             fix_indirect(&mut self.current.stream);
             self.current.stream.set_dispatch_cadence(cadence);

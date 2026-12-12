@@ -22,7 +22,7 @@ Usage:
 Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags always override):
   low-ram     <=18 GiB Mac:  Series S, 1280x720, no retina, max tex 128, FG off, tight RAM
   balanced    19–36 GiB Mac: Series S, 1280x720, no retina, max tex 256, FG on
-  1080p       Fullscreen:    Series S, fullscreen capped to 1920x1080 drawable, Direct MSL, FG on, RAM-safe textures
+  1080p       Fullscreen:    Series S, fullscreen capped to 1920x1080 drawable, FG on, RAM-safe textures
   high        37–48 GiB Mac: Series S, 1600x900, no retina, full textures, FG on
   quality     >48 GiB Mac:   Series X, 1920x1080, no retina, full textures, full render scale, FG on
   bench       Benchmark:     Series S, 1280x720, no retina, max tex 256, FG off, stats=2, log=info
@@ -265,17 +265,15 @@ apply_preset() {
             ;;
         1080p)
             # RAM-safe 1080p fullscreen preset: caps the Metal drawable at 1920x1080
-            # (CoreAnimation hardware-scales to 4K/5K panels at 0 ms GPU cost), enables
-            # Direct MSL compute lowering, keeps Series S memory footprint, and scales
+            # (CoreAnimation hardware-scales to 4K/5K panels at 0 ms GPU cost), keeps
+            # Series S memory footprint and proven DXIL shader translation, and scales
             # texture caps / FG to host RAM so 16-24 GiB Macs stay out of swap.
             CONSOLE="series-s"
             preset_val ENV_FULLSCREEN MACBOX_FULLSCREEN "1"
             preset_val ENV_DRAWABLE_MAX MACBOX_DRAWABLE_MAX "1920x1080"
-            preset_val ENV_DISPLAY_MODE MACBOX_DISPLAY_MODE "1920x1080@60"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
             preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
-            preset_val ENV_DIRECT_MSL MACBOX_METAL_DIRECT_MSL "1"
             if [ "$DETECTED_GIB" -gt 0 ] && [ "$DETECTED_GIB" -le 18 ]; then
                 preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "128"
                 preset_val ENV_FG MACBOX_METALFX_FG "0"
@@ -300,7 +298,7 @@ apply_preset() {
                 preset_val ENV_PAIRED_MAX_VGPRS MACBOX_PAIRED_MAX_VGPRS "36"
             fi
             preset_val ENV_SPLIT_WRAPS_MB MACBOX_SPLIT_WRAPS_MB "32"
-            preset_val ENV_RENDER_SCALE MACBOX_RENDER_SCALE "0.67"
+            preset_val ENV_RENDER_SCALE MACBOX_RENDER_SCALE "1.0"
             ;;
         high)
             # Between balanced and quality: keeps balanced's Series S profile

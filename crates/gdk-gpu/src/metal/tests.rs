@@ -6669,3 +6669,87 @@ fn fused_msaa_resolve_and_discard_produce_exact_pixels() {
         m.release(msaa.handle);
     }
 }
+
+#[test]
+fn direct_msl_root_constant_specialization_matches_generic_on_hardware() {
+    let Some(m) = bridge("direct_msl_root_constant_specialization_matches_generic_on_hardware") else { return };
+    // Direct MSL compute shader using `msl_rc_u32`:
+    //   byte 0  = mode (root constant, specialized)
+    //   byte 4  = bias (root constant, specialized)
+    //   byte 8  = output heap slot (dynamic descriptor index, NOT specialized)
+    let generic_msl = r#"#include <metal_stdlib>
+using namespace metal;
+struct MslHeapEntry { ulong gpu; ulong metadata; ulong _pad; };
+#ifndef MSL_RC_SPEC
+static inline uint msl_rc_u32(constant uchar *root_args, uint byte_off) { return *reinterpret_cast<constant uint*>(root_args + byte_off); }
+#endif
+kernel void main_cs(
+    const device MslHeapEntry *__restrict view_heap [[buffer(0)]],
+    const device MslHeapEntry *__restrict sampler_heap [[buffer(1)]],
+    constant uchar *__restrict root_args [[buffer(2)]],
+    uint3 _tid [[thread_position_in_grid]]
+) {
+    uint mode = msl_rc_u32(root_args, 0u);
+    uint bias = msl_rc_u32(root_args, 4u);
+    uint slot = msl_rc_u32(root_args, 8u);
+    device uint *out = reinterpret_cast<device uint*>(view_heap[slot].gpu);
+    uint x = _tid.x;
+    out[x] = (mode == 1u) ? (x * 3u + bias) : ((x ^ 0x5A5Au) + bias);
+}
+"#;
+    let spec_msl = gdk_shader::emit::specialize_msl_root_constants(generic_msl, &[(0, 1), (4, 7)])
+        .expect("specialize_msl_root_constants");
+    let p_gen = m.compute_pipeline_msl(generic_msl, [32, 1, 1]).expect("generic PSO");
+    let p_spec = m.compute_pipeline_msl(&spec_msl, [32, 1, 1]).expect("specialized PSO");
+    assert_ne!(p_gen.handle, p_spec.handle);
+
+    let out_a = m.new_buffer(32 * 4).expect("out_a");
+    let out_b = m.new_buffer(32 * 4).expect("out_b");
+    let heap = m.new_buffer(2 * 24).expect("heap");
+    let samplers = m.new_buffer(24).expect("samplers");
+    // SAFETY: `heap.cpu` holds two 24-byte `MslHeapEntry` records.
+    unsafe {
+        let e = heap.cpu as *mut u64;
+        *e.add(0) = out_a.gpu;
+        *e.add(1) = 32 * 4;
+        *e.add(2) = 0;
+        *e.add(3) = out_b.gpu;
+        *e.add(4) = 32 * 4;
+        *e.add(5) = 0;
+    }
+
+    let run = |pipe: Handle, mode: u32, bias: u32, slot: u32| {
+        let mut args = [0u8; 16];
+        args[0..4].copy_from_slice(&mode.to_le_bytes());
+        args[4..8].copy_from_slice(&bias.to_le_bytes());
+        args[8..12].copy_from_slice(&slot.to_le_bytes());
+        let mut s = Stream::default();
+        s.dispatch(pipe, [32, 1, 1], (heap.handle, samplers.handle), &args, [1, 1, 1]);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    };
+
+    // Run generic into slot 0, specialized into slot 1 (proving dynamic slot 1 still works!).
+    run(p_gen.handle, 1, 7, 0);
+    run(p_spec.handle, 1, 7, 1);
+    // SAFETY: GPU dispatches finished; both output buffers hold 32 u32s.
+    let res_a = unsafe { std::slice::from_raw_parts(out_a.cpu as *const u32, 32) };
+    let res_b = unsafe { std::slice::from_raw_parts(out_b.cpu as *const u32, 32) };
+    for i in 0..32u32 {
+        let want = i * 3 + 7;
+        assert_eq!(res_a[i as usize], want, "generic mismatch at {i}");
+        assert_eq!(res_b[i as usize], want, "specialized mismatch at {i}");
+    }
+
+    // Switching mode to 2 on generic produces the other branch cleanly.
+    run(p_gen.handle, 2, 11, 0);
+    // SAFETY: GPU dispatch finished.
+    let res_a2 = unsafe { std::slice::from_raw_parts(out_a.cpu as *const u32, 32) };
+    for i in 0..32u32 {
+        assert_eq!(res_a2[i as usize], (i ^ 0x5A5A) + 11, "mode=2 mismatch at {i}");
+    }
+
+    for h in [p_gen.handle, p_spec.handle, out_a.handle, out_b.handle, heap.handle, samplers.handle] {
+        m.release(h);
+    }
+}

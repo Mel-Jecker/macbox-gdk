@@ -61,13 +61,26 @@ pub(crate) unsafe fn write_entry(dst: *mut Entry, entry: Entry) {
     // SAFETY: `Entry` is `#[repr(C)]` of three `u64`s (8-byte aligned).
     let words = unsafe { &*(dst.cast::<[AtomicU64; 3]>()) };
     words[2].store(0, Ordering::Release);
-    // Prevent ARM64 from reordering the new `gpu`/`view` stores ahead of
-    // zeroing `metadata`, which would expose `(new_gpu, old_len)` to shaders.
-    std::sync::atomic::fence(Ordering::SeqCst);
+    // Order zeroing `metadata` ahead of updating `view`/`gpu` so a concurrent
+    // reader never observes `(new_gpu, old_len)`: on x86_64/Rosetta TSO stores
+    // retire in program order (compiler barrier only); on ARM64 `dmb ish`.
+    std::sync::atomic::fence(Ordering::Release);
     words[1].store(entry.view, Ordering::Relaxed);
     words[0].store(entry.gpu, Ordering::Relaxed);
-    words[2].store(entry.metadata, Ordering::Release);
+    if entry.metadata != 0 {
+        words[2].store(entry.metadata, Ordering::Release);
+    }
 }
+
+const SLOT_TEX: u8 = 1 << 0;
+const SLOT_DEPTH: u8 = 1 << 1;
+const SLOT_TEXBACK: u8 = 1 << 2;
+const SLOT_TYPED: u8 = 1 << 3;
+const SLOT_UAV_BUF: u8 = 1 << 4;
+const SLOT_RTAS: u8 = 1 << 5;
+const SLOT_LATE: u8 = 1 << 6;
+const SLOT_SPECIAL_MASK: u8 =
+    SLOT_TEX | SLOT_DEPTH | SLOT_TEXBACK | SLOT_TYPED | SLOT_UAV_BUF | SLOT_RTAS;
 
 /// Sentinel stored in `MetalHeap::keys` by [`forget_uses`] so `mirror` still
 /// re-syncs a forgotten slot if the title later writes or clears it, while
@@ -414,22 +427,34 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         }
         None => None,
     };
-    if let Some(w) = &cached.owner {
-        let t = w.upgrade()?;
-        if t.is_evicted() {
-            return None;
-        }
-        t.touch(frame);
-    }
-    let texture = match &cached.texture {
-        Some(w) => {
-            let t = w.upgrade()?;
+    let texture = match (&cached.owner, &cached.texture) {
+        (Some(ow), Some(tw)) if Weak::ptr_eq(ow, tw) => {
+            let t = tw.upgrade()?;
             if t.is_evicted() {
                 return None;
             }
+            t.touch(frame);
             Some(t)
         }
-        None => None,
+        (owner, texture) => {
+            if let Some(w) = owner {
+                let t = w.upgrade()?;
+                if t.is_evicted() {
+                    return None;
+                }
+                t.touch(frame);
+            }
+            match texture {
+                Some(w) => {
+                    let t = w.upgrade()?;
+                    if t.is_evicted() {
+                        return None;
+                    }
+                    Some(t)
+                }
+                None => None,
+            }
+        }
     };
     if let (Some(f), Some(t)) = (cached.fmip, texture.as_ref()) {
         crate::metal::texture::cached_view_noted(t, f);
@@ -583,8 +608,12 @@ pub(crate) struct MetalHeap {
     /// Per-slot stripe locks guarding `entries`/`addresses`/`strides`/`keys`
     /// and the currently-bound CPU-fed texture per slot (for `live_slots`).
     slot_locks: Box<[CachePadded<Mutex<HashMap<u32, Arc<crate::metal::texture::MetalTexture>>>>]>,
-    /// Lock-free bitset mirroring keys in `slot_locks` so non-texture slots skip HashMap lookup.
+    /// Lock-free bitset mirroring keys in `slot_locks` for sparse iteration in
+    /// [`invalidate_remade_texture_slots`].
     tex_bits: Box<[AtomicU64]>,
+    /// Packed per-slot presence bits (`SLOT_*`) so hot clear/buffer rewrites
+    /// test all 7 side-table flags in a single byte load instead of 7 arrays.
+    slot_flags: Box<[AtomicU8]>,
     /// The frame of the last whole scan.
     scanned: AtomicU64,
     /// Slots made null by [`forget_uses`] waiting to be re-mirrored once new
@@ -597,25 +626,15 @@ pub(crate) struct MetalHeap {
     strides: Option<Ours>,
     /// Slots currently viewing a depth/stencil texture: `(texture, unordered)`.
     depth_slots: RwLock<HashMap<u32, (Arc<crate::metal::texture::MetalTexture>, bool)>>,
-    /// Lock-free bitset mirroring keys in `depth_slots` so non-depth slots skip locking.
-    depth_bits: Box<[AtomicU64]>,
     /// Slots holding an unordered view of a texture kind named by `crate::texback`.
     texback_slots: RwLock<HashMap<u32, usize>>,
-    /// Lock-free bitset mirroring keys in `texback_slots`.
-    texback_bits: Box<[AtomicU64]>,
     /// Slots currently referencing a [`TypedView`], keeping its `Arc` alive
     /// while the slot holds its `resource_id`.
     typed_slots: RwLock<HashMap<u32, Arc<TypedView>>>,
-    /// Lock-free bitset mirroring keys in `typed_slots` so non-typed slots skip locking.
-    typed_bits: Box<[AtomicU64]>,
     /// Slots currently holding a writable buffer UAV `(va, len)`.
     uav_buf_slots: RwLock<HashMap<u32, (u64, u64)>>,
-    /// Lock-free bitset mirroring keys in `uav_buf_slots` so non-UAV slots skip locking.
-    uav_buf_bits: Box<[AtomicU64]>,
     /// Slots with entries the GPU has yet to write ([`MetalHeap::set`]).
     late_bits: Box<[AtomicU64]>,
-    /// Lock-free bitset mirroring dim-11 RTAS SRV slots registered in [`RTAS_SLOTS`].
-    rtas_bits: Box<[AtomicU64]>,
     /// Per slot, the `MostDetailedMip` its view of a texture that follows its
     /// views counts there (`crate::follow_mip::NONE`: none). Made only with
     /// `MACBOX_TEX_FOLLOW_MIN` on: `None` without it.
@@ -683,21 +702,17 @@ impl MetalHeap {
             chunk_seen,
             slot_locks: (0..SLOT_LOCKS).map(|_| CachePadded::new(Mutex::new(HashMap::default()))).collect(),
             tex_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            slot_flags: (0..count as usize).map(|_| AtomicU8::new(0)).collect(),
             scanned: AtomicU64::new(u64::MAX),
             forgotten: Mutex::new(Vec::new()),
             forgotten_epoch: AtomicU64::new(0),
             memory: None,
             strides: None,
             depth_slots: RwLock::new(HashMap::default()),
-            depth_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             texback_slots: RwLock::new(HashMap::default()),
-            texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             typed_slots: RwLock::new(HashMap::default()),
-            typed_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             uav_buf_slots: RwLock::new(HashMap::default()),
-            uav_buf_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            rtas_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             slot_mips: (!sampler && crate::follow_mip::on())
                 .then(|| (0..count).map(|_| AtomicU8::new(crate::follow_mip::NONE)).collect()),
         };
@@ -805,7 +820,7 @@ impl MetalHeap {
     /// If slot `index` views a depth/stencil texture, returns `(texture, unordered)`.
     pub(crate) fn depth_at(&self, index: u32) -> Option<(Arc<crate::metal::texture::MetalTexture>, bool)> {
         let idx = index as usize;
-        if idx >= self.count as usize || (self.depth_bits[idx >> 6].load(Ordering::Acquire) & (1u64 << (idx & 63))) == 0 {
+        if idx >= self.count as usize || (self.slot_flags[idx].load(Ordering::Acquire) & SLOT_DEPTH) == 0 {
             return None;
         }
         self.depth_slots.read().unwrap_or_else(|e| e.into_inner()).get(&index).cloned()
@@ -814,15 +829,14 @@ impl MetalHeap {
     #[inline]
     fn set_typed_slot(&self, index: u32, tv: Option<Arc<TypedView>>) {
         let idx_u = index as usize;
-        let bit = 1u64 << (idx_u & 63);
         let new_shadow = tv.as_ref().and_then(|t| t.shadow.as_ref().map(|_| Arc::clone(t)));
         let new_range = tv.as_ref().map(|t| (t.va, t.len));
         let new_view = tv.as_ref().map(Arc::clone);
         let old = if let Some(tv) = tv {
-            self.typed_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
+            self.slot_flags[idx_u].fetch_or(SLOT_TYPED, Ordering::Release);
             self.typed_slots.write().unwrap_or_else(|e| e.into_inner()).insert(index, tv)
-        } else if (self.typed_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
-            self.typed_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+        } else if (self.slot_flags[idx_u].load(Ordering::Relaxed) & SLOT_TYPED) != 0 {
+            self.slot_flags[idx_u].fetch_and(!SLOT_TYPED, Ordering::Release);
             self.typed_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index)
         } else {
             None
@@ -873,9 +887,8 @@ impl MetalHeap {
     #[inline]
     fn set_rtas_slot(&self, index: u32, title_va: u64) {
         let idx_u = index as usize;
-        let bit = 1u64 << (idx_u & 63);
         if title_va != 0 {
-            self.rtas_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
+            self.slot_flags[idx_u].fetch_or(SLOT_RTAS, Ordering::Release);
             let heap = self as *const MetalHeap as usize;
             let mut st = rtas_slots().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(prev) = st.by_slot.insert((heap, index), title_va)
@@ -888,8 +901,8 @@ impl MetalHeap {
                 }
             }
             st.by_va.entry(title_va).or_default().insert((heap, index));
-        } else if (self.rtas_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
-            self.rtas_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+        } else if (self.slot_flags[idx_u].load(Ordering::Relaxed) & SLOT_RTAS) != 0 {
+            self.slot_flags[idx_u].fetch_and(!SLOT_RTAS, Ordering::Release);
             let heap = self as *const MetalHeap as usize;
             let mut st = rtas_slots().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(prev) = st.by_slot.remove(&(heap, index))
@@ -906,9 +919,8 @@ impl MetalHeap {
     #[inline]
     fn take_typed_slot(&self, index: u32) -> Option<Arc<TypedView>> {
         let idx_u = index as usize;
-        let bit = 1u64 << (idx_u & 63);
-        let old = if (self.typed_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
-            self.typed_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+        let old = if (self.slot_flags[idx_u].load(Ordering::Relaxed) & SLOT_TYPED) != 0 {
+            self.slot_flags[idx_u].fetch_and(!SLOT_TYPED, Ordering::Release);
             self.typed_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index)
         } else {
             None
@@ -926,17 +938,16 @@ impl MetalHeap {
     #[inline]
     fn set_uav_buf_slot(&self, index: u32, range: Option<(u64, u64)>) {
         let idx_u = index as usize;
-        let bit = 1u64 << (idx_u & 63);
-        let had_bit = (self.uav_buf_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0;
+        let had_bit = (self.slot_flags[idx_u].load(Ordering::Relaxed) & SLOT_UAV_BUF) != 0;
         if !shadow_gpu_sync_enabled() && !had_bit {
             return;
         }
         let range = if shadow_gpu_sync_enabled() { range } else { None };
         let old = if let Some(r) = range {
-            self.uav_buf_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
+            self.slot_flags[idx_u].fetch_or(SLOT_UAV_BUF, Ordering::Release);
             self.uav_buf_slots.write().unwrap_or_else(|e| e.into_inner()).insert(index, r)
         } else if had_bit {
-            self.uav_buf_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+            self.slot_flags[idx_u].fetch_and(!SLOT_UAV_BUF, Ordering::Release);
             self.uav_buf_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index)
         } else {
             None
@@ -954,7 +965,7 @@ impl MetalHeap {
     /// If slot `index` holds an unordered view of a `crate::texback` texture, returns its title resource.
     pub(crate) fn texback_at(&self, index: u32) -> Option<This> {
         let idx = index as usize;
-        if idx >= self.count as usize || (self.texback_bits[idx >> 6].load(Ordering::Acquire) & (1u64 << (idx & 63))) == 0 {
+        if idx >= self.count as usize || (self.slot_flags[idx].load(Ordering::Acquire) & SLOT_TEXBACK) == 0 {
             return None;
         }
         self.texback_slots.read().unwrap_or_else(|e| e.into_inner()).get(&index).map(|&r| r as This)
@@ -1167,86 +1178,58 @@ impl MetalHeap {
         }
     }
 
-    /// Scans `ranges` and balances the resulting changed slots across Rayon
-    /// workers along 256-slot stripe boundaries so dense dirty pages never
-    /// stack onto a single worker while sibling workers scan clean pages.
+    /// Scans and mirrors changed slots across `ranges` in a single parallel pass
+    /// along 256-slot stripe boundaries so each worker keeps scanned title
+    /// memory hot in L1/L2 cache and avoids a second Rayon fork-join barrier.
     pub(crate) fn sync_ranges_parallel(&self, ranges: &[(u32, u32)], slots_n: u64, start: u64, step: u64) {
         if ranges.is_empty() {
             return;
         }
         let timed = crate::metal::queue::stats_timing_on();
-        let (changed, scanned) = if slots_n >= 16_384 {
-            use rayon::prelude::*;
-            let workers = rayon::current_num_threads().clamp(1, 6);
-            let parts: Vec<(Vec<u32>, u64)> = if ranges.len() >= workers {
-                let chunk = ranges.len().div_ceil(workers);
-                ranges
-                    .par_chunks(chunk)
-                    .map(|slice| self.scan_changed_ranges(slice, start, step))
-                    .collect()
-            } else {
-                // Split few large contiguous ranges into even chunks so Rayon workers stay busy.
-                let piece = (slots_n as usize).div_ceil(workers).max(1024) as u32;
-                let mut sub: Vec<(u32, u32)> = Vec::with_capacity(workers * 2);
-                for &(mut a, b) in ranges {
-                    let b = b.min(self.count);
-                    while a < b {
-                        let e = a.saturating_add(piece).min(b);
-                        sub.push((a, e));
-                        a = e;
-                    }
+        let workers = rayon::current_num_threads().clamp(1, 8);
+        if slots_n < 4_096 || workers <= 1 {
+            let (changed, scanned) = self.scan_changed_ranges(ranges, start, step);
+            if changed.is_empty() {
+                if timed {
+                    super::note_metal_sync_detail(scanned, 0, 0);
                 }
-                sub.par_iter()
-                    .map(|&r| self.scan_changed_ranges(std::slice::from_ref(&r), start, step))
-                    .collect()
-            };
-            let total_changed: usize = parts.iter().map(|(c, _)| c.len()).sum();
-            let mut merged = Vec::with_capacity(total_changed);
-            let mut total_scanned = 0u64;
-            for (c, s) in parts {
-                merged.extend(c);
-                total_scanned += s;
+                return;
             }
-            (merged, total_scanned)
-        } else {
-            self.scan_changed_ranges(ranges, start, step)
-        };
-        if changed.is_empty() {
-            if timed {
-                super::note_metal_sync_detail(scanned, 0, 0);
+            let t0 = timed.then(std::time::Instant::now);
+            self.sync_range_indices(&changed, start, step);
+            if let Some(t0) = t0 {
+                super::note_metal_sync_detail(scanned, changed.len() as u64, t0.elapsed().as_nanos() as u64);
             }
             return;
         }
-        let t0 = timed.then(std::time::Instant::now);
-        if changed.len() >= 256 {
-            use rayon::prelude::*;
-            let workers = rayon::current_num_threads().clamp(1, 6);
-            let target = changed.len().div_ceil(workers).max(64);
-            let mut slices: Vec<&[u32]> = Vec::with_capacity(workers);
-            let mut pos = 0usize;
-            while pos < changed.len() {
-                let mut end = (pos + target).min(changed.len());
-                // Align cut to a 256-slot stripe boundary so sibling workers do
-                // not contend on the same `slot_locks` stripe.
-                if end < changed.len() {
-                    let stripe = changed[end - 1] >> 8;
-                    while end < changed.len() && (changed[end] >> 8) == stripe {
-                        end += 1;
-                    }
-                }
-                slices.push(&changed[pos..end]);
-                pos = end;
+        use rayon::prelude::*;
+        let target_piece = ((slots_n as usize).div_ceil(workers * 4).max(512) as u32 + 255) & !255;
+        let mut tasks: Vec<(u32, u32)> = Vec::with_capacity(ranges.len().max(workers * 4));
+        for &(mut a, b) in ranges {
+            let b = b.min(self.count);
+            while a < b {
+                let aligned_next = ((a + target_piece) & !255).max(a + 256);
+                let e = aligned_next.min(b);
+                tasks.push((a, e));
+                a = e;
             }
-            if slices.len() >= 2 {
-                slices.par_iter().for_each(|slice| self.sync_range_indices(slice, start, step));
-            } else {
-                self.sync_range_indices(&changed, start, step);
-            }
-        } else {
-            self.sync_range_indices(&changed, start, step);
         }
-        if let Some(t0) = t0 {
-            super::note_metal_sync_detail(scanned, changed.len() as u64, t0.elapsed().as_nanos() as u64);
+        let (total_scanned, total_changed, total_chg_ns) = tasks
+            .par_iter()
+            .map(|&r| {
+                let (changed, scanned) = self.scan_changed_ranges(std::slice::from_ref(&r), start, step);
+                if changed.is_empty() {
+                    return (scanned, 0u64, 0u64);
+                }
+                let t0 = timed.then(std::time::Instant::now);
+                self.sync_range_indices(&changed, start, step);
+                let chg_ns = t0.map_or(0, |t| t.elapsed().as_nanos() as u64);
+                (scanned, changed.len() as u64, chg_ns)
+            })
+            .reduce(|| (0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+        if timed {
+            let div = (workers.min(tasks.len())).max(1) as u64;
+            super::note_metal_sync_detail(total_scanned, total_changed, total_chg_ns / div);
         }
     }
 
@@ -1623,32 +1606,53 @@ impl MetalHeap {
         Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
     )> {
         let idx_u = index as usize;
-        let bit = 1u64 << (idx_u & 63);
+        let flags = self.slot_flags[idx_u].load(Ordering::Acquire);
         let mut old_tex = None;
         let mut old_depth = None;
-        if (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
-            self.tex_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
-            old_tex = stripe.remove(&index);
-            if let Some(old) = &old_tex {
-                self.follow_slot(idx_u, Some(old), None, None, crate::follow_mip::pin_src::OTHER);
-                crate::metal::texture::remove_slot(old);
+        if (flags & SLOT_SPECIAL_MASK) != 0 {
+            if (flags & SLOT_TEX) != 0 {
+                let bit = 1u64 << (idx_u & 63);
+                self.tex_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+                self.slot_flags[idx_u].fetch_and(!SLOT_TEX, Ordering::Release);
+                old_tex = stripe.remove(&index);
+                if let Some(old) = &old_tex {
+                    self.follow_slot(idx_u, Some(old), None, None, crate::follow_mip::pin_src::OTHER);
+                    crate::metal::texture::remove_slot(old);
+                }
+            }
+            if (flags & SLOT_DEPTH) != 0 {
+                old_depth = self.depth_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
+                self.slot_flags[idx_u].fetch_and(!SLOT_DEPTH, Ordering::Release);
+            }
+            if (flags & SLOT_TEXBACK) != 0 {
+                self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
+                self.slot_flags[idx_u].fetch_and(!SLOT_TEXBACK, Ordering::Release);
+            }
+            if (flags & SLOT_TYPED) != 0 {
+                self.set_typed_slot(index, None);
+            }
+            if (flags & SLOT_RTAS) != 0 {
+                self.set_rtas_slot(index, 0);
+            }
+            if (flags & SLOT_UAV_BUF) != 0 {
+                self.set_uav_buf_slot(index, None);
             }
         }
-        if (self.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
-            old_depth = self.depth_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
-            self.depth_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+        if self.slot_tex_root[idx_u].load(Ordering::Relaxed) != 0 {
+            self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         }
-        if (self.texback_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
-            self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
-            self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+        if self.slot_wraps[idx_u].load(Ordering::Relaxed) != 0 {
+            self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
         }
-        self.set_typed_slot(index, None);
-        self.set_rtas_slot(index, 0);
-        self.set_uav_buf_slot(index, None);
-        self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
-        self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
-        self.slot_nulls[idx_u].store(0, Ordering::Relaxed);
-        self.set_maybe_batched(index, unwritten_entry, false, old_tex.as_ref(), None, late_batch);
+        if self.slot_nulls[idx_u].load(Ordering::Relaxed) != 0 {
+            self.slot_nulls[idx_u].store(0, Ordering::Relaxed);
+        }
+        if (flags & SLOT_LATE) == 0 {
+            // SAFETY: inside our entries.
+            unsafe { write_entry(self.entries.add(idx_u), unwritten_entry) };
+        } else {
+            self.set_maybe_batched(index, unwritten_entry, false, old_tex.as_ref(), None, late_batch);
+        }
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write([0; 4]) };
@@ -1743,29 +1747,41 @@ impl MetalHeap {
         Option<(u64, u32)>,
     ) {
         let idx_u = index as usize;
-        let bit = 1u64 << (idx_u & 63);
+        let flags = self.slot_flags[idx_u].load(Ordering::Acquire);
         let mut old_tex = None;
         let mut old_depth = None;
-        if (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
-            self.tex_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
-            old_tex = stripe.remove(&index);
-            if let Some(old) = &old_tex {
-                self.follow_slot(idx_u, Some(old), None, None, crate::follow_mip::pin_src::OTHER);
-                crate::metal::texture::remove_slot(old);
+        if (flags & SLOT_SPECIAL_MASK) != 0 {
+            if (flags & SLOT_TEX) != 0 {
+                let bit = 1u64 << (idx_u & 63);
+                self.tex_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+                self.slot_flags[idx_u].fetch_and(!SLOT_TEX, Ordering::Release);
+                old_tex = stripe.remove(&index);
+                if let Some(old) = &old_tex {
+                    self.follow_slot(idx_u, Some(old), None, None, crate::follow_mip::pin_src::OTHER);
+                    crate::metal::texture::remove_slot(old);
+                }
+            }
+            if (flags & SLOT_DEPTH) != 0 {
+                old_depth = self.depth_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
+                self.slot_flags[idx_u].fetch_and(!SLOT_DEPTH, Ordering::Release);
+            }
+            if (flags & SLOT_TEXBACK) != 0 {
+                self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
+                self.slot_flags[idx_u].fetch_and(!SLOT_TEXBACK, Ordering::Release);
+            }
+            if (flags & SLOT_TYPED) != 0 {
+                self.set_typed_slot(index, None);
+            }
+            if (flags & SLOT_RTAS) != 0 {
+                self.set_rtas_slot(index, 0);
             }
         }
-        if (self.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
-            old_depth = self.depth_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
-            self.depth_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+        if (flags & SLOT_UAV_BUF) != 0 || (unordered && va != 0 && size != 0 && shadow_gpu_sync_enabled()) {
+            self.set_uav_buf_slot(index, (unordered && va != 0 && size != 0).then_some((va, size)));
         }
-        if (self.texback_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
-            self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
-            self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+        if self.slot_tex_root[idx_u].load(Ordering::Relaxed) != 0 {
+            self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         }
-        self.set_typed_slot(index, None);
-        self.set_rtas_slot(index, 0);
-        self.set_uav_buf_slot(index, (unordered && va != 0 && size != 0).then_some((va, size)));
-        self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Release);
         let chunk = index >> WRAP_CHUNK_SHIFT;
@@ -1777,7 +1793,12 @@ impl MetalHeap {
         } else {
             Some((wrap_id, chunk))
         };
-        self.set_maybe_batched(index, entry, false, old_tex.as_ref(), None, late_batch);
+        if (flags & SLOT_LATE) == 0 {
+            // SAFETY: inside our entries.
+            unsafe { write_entry(self.entries.add(idx_u), entry) };
+        } else {
+            self.set_maybe_batched(index, entry, false, old_tex.as_ref(), None, late_batch);
+        }
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write(words) };
@@ -1829,7 +1850,8 @@ impl MetalHeap {
     ) {
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
-        let had_tex = (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0;
+        let flags = self.slot_flags[idx_u].load(Ordering::Acquire);
+        let had_tex = (flags & SLOT_TEX) != 0;
         let mut old_tex = None;
         let mut old_depth = None;
         self.slot_nulls[idx_u].store(hit.null_view, Ordering::Relaxed);
@@ -1853,10 +1875,12 @@ impl MetalHeap {
                     Some(t) => {
                         late = crate::metal::texture::add_slot(&t);
                         self.tex_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
+                        self.slot_flags[idx_u].fetch_or(SLOT_TEX, Ordering::Release);
                         stripe.insert(index, t)
                     }
                     None => {
                         self.tex_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+                        self.slot_flags[idx_u].fetch_and(!SLOT_TEX, Ordering::Release);
                         stripe.remove(&index)
                     }
                 };
@@ -1869,19 +1893,30 @@ impl MetalHeap {
         }
         if let Some(dt) = hit.depth {
             old_depth = self.depth_slots.write().unwrap_or_else(|e| e.into_inner()).insert(index, dt);
-            self.depth_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
-        } else if (self.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
+            self.slot_flags[idx_u].fetch_or(SLOT_DEPTH, Ordering::Release);
+        } else if (flags & SLOT_DEPTH) != 0 {
             old_depth = self.depth_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
-            self.depth_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+            self.slot_flags[idx_u].fetch_and(!SLOT_DEPTH, Ordering::Release);
         }
-        if (self.texback_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
+        if (flags & SLOT_TEXBACK) != 0 {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
-            self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+            self.slot_flags[idx_u].fetch_and(!SLOT_TEXBACK, Ordering::Release);
         }
-        self.set_typed_slot(index, hit.typed_view);
-        self.set_rtas_slot(index, 0);
-        self.set_uav_buf_slot(index, hit.buf_uav);
-        self.set_maybe_batched(index, hit.entry, late, old_tex.as_ref(), stripe.get(&index), late_batch);
+        if hit.typed_view.is_some() || (flags & SLOT_TYPED) != 0 {
+            self.set_typed_slot(index, hit.typed_view);
+        }
+        if (flags & SLOT_RTAS) != 0 {
+            self.set_rtas_slot(index, 0);
+        }
+        if (flags & SLOT_UAV_BUF) != 0 || (hit.buf_uav.is_some() && shadow_gpu_sync_enabled()) {
+            self.set_uav_buf_slot(index, hit.buf_uav);
+        }
+        if !late && (flags & SLOT_LATE) == 0 {
+            // SAFETY: inside our entries.
+            unsafe { write_entry(self.entries.add(idx_u), hit.entry) };
+        } else {
+            self.set_maybe_batched(index, hit.entry, late, old_tex.as_ref(), stripe.get(&index), late_batch);
+        }
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write(hit.words) };
@@ -1918,7 +1953,8 @@ impl MetalHeap {
     ) {
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
-        let had_tex = (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0;
+        let flags = self.slot_flags[idx_u].load(Ordering::Acquire);
+        let had_tex = (flags & SLOT_TEX) != 0;
         let mut old_tex = None;
         let mut old_depth = None;
         let mut meta = SlotMeta::default();
@@ -2003,10 +2039,12 @@ impl MetalHeap {
                     Some(t) => {
                         late = crate::metal::texture::add_slot(&t);
                         self.tex_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
+                        self.slot_flags[idx_u].fetch_or(SLOT_TEX, Ordering::Release);
                         stripe.insert(index, t)
                     }
                     None => {
                         self.tex_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+                        self.slot_flags[idx_u].fetch_and(!SLOT_TEX, Ordering::Release);
                         stripe.remove(&index)
                     }
                 };
@@ -2019,10 +2057,10 @@ impl MetalHeap {
         }
         if let Some(dt) = new_depth {
             old_depth = self.depth_slots.write().unwrap_or_else(|e| e.into_inner()).insert(index, dt);
-            self.depth_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
-        } else if (self.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
+            self.slot_flags[idx_u].fetch_or(SLOT_DEPTH, Ordering::Release);
+        } else if (flags & SLOT_DEPTH) != 0 {
             old_depth = self.depth_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
-            self.depth_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+            self.slot_flags[idx_u].fetch_and(!SLOT_DEPTH, Ordering::Release);
         }
         self.set_typed_slot(index, new_typed_view);
         self.set_rtas_slot(index, meta.rtas_va);
@@ -2032,10 +2070,10 @@ impl MetalHeap {
         self.set_uav_buf_slot(index, meta.buf_uav);
         if let Some(tb) = new_texback {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).insert(index, tb);
-            self.texback_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
-        } else if (self.texback_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
+            self.slot_flags[idx_u].fetch_or(SLOT_TEXBACK, Ordering::Release);
+        } else if (flags & SLOT_TEXBACK) != 0 {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
-            self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+            self.slot_flags[idx_u].fetch_and(!SLOT_TEXBACK, Ordering::Release);
         }
         self.set_maybe_batched(index, entry, late, old_tex.as_ref(), stripe.get(&index), late_batch);
         if let Some((_, addresses, _)) = &self.memory {
@@ -2099,7 +2137,7 @@ impl MetalHeap {
     ) {
         let i = index as usize;
         let bit = 1u64 << (i & 63);
-        if !late && self.late_bits[i >> 6].load(Ordering::Acquire) & bit == 0 {
+        if !late && (self.slot_flags[i].load(Ordering::Acquire) & SLOT_LATE) == 0 {
             // SAFETY: inside our entries.
             unsafe { write_entry(self.entries.add(i), entry) };
             return;
@@ -2108,10 +2146,11 @@ impl MetalHeap {
             .filter(|t| crate::metal::texture::follows(t) && crate::follow_mip::skip_on())
             .cloned();
         if let Some(batch) = late_batch {
-            // Mark `late_bits` immediately so any subsequent write to the same
-            // slot within this stripe also queues late; `flush_late_batch`
-            // re-asserts `late_bits` under `LATE_SLOTS` before releasing the stripe.
+            // Mark `late_bits` / `SLOT_LATE` immediately so any subsequent write to
+            // the same slot within this stripe also queues late; `flush_late_batch`
+            // re-asserts them under `LATE_SLOTS` before releasing the stripe.
             self.late_bits[i >> 6].fetch_or(bit, Ordering::Release);
+            self.slot_flags[i].fetch_or(SLOT_LATE, Ordering::Release);
             batch.push((index, entry, old.cloned(), named));
             return;
         }
@@ -2119,6 +2158,7 @@ impl MetalHeap {
         let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
         *slots.get_or_insert_with(HashMap::default).entry((me, index)).or_default() += 1;
         self.late_bits[i >> 6].fetch_or(bit, Ordering::Release);
+        self.slot_flags[i].fetch_or(SLOT_LATE, Ordering::Release);
         {
             let mut q = LATE.lock().unwrap_or_else(|e| e.into_inner());
             q.push((me, index, entry, old.cloned(), named));
@@ -2141,6 +2181,7 @@ impl MetalHeap {
             *map.entry((me, index)).or_default() += 1;
             let i = index as usize;
             self.late_bits[i >> 6].fetch_or(1u64 << (i & 63), Ordering::Release);
+            self.slot_flags[i].fetch_or(SLOT_LATE, Ordering::Release);
         }
         {
             let mut q = LATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2470,6 +2511,7 @@ fn written_n(
         if let Some(h) = h {
             let i = index as usize;
             h.late_bits[i >> 6].fetch_and(!(1u64 << (i & 63)), Ordering::Release);
+            h.slot_flags[i].fetch_and(!SLOT_LATE, Ordering::Release);
         }
     }
 }
@@ -4407,9 +4449,9 @@ pub(crate) fn evict_textures(targets: &[Arc<crate::metal::texture::MetalTexture>
                     let idx_u = idx as usize;
                     let bit = 1u64 << (idx_u & 63);
                     h.tex_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
-                    if (h.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
+                    let flags = h.slot_flags[idx_u].fetch_and(!(SLOT_TEX | SLOT_DEPTH), Ordering::AcqRel);
+                    if (flags & SLOT_DEPTH) != 0 {
                         h.depth_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&idx);
-                        h.depth_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
                     }
                     crate::metal::texture::remove_slot(&old);
                     h.slot_tex_root[idx_u].store(0, Ordering::Relaxed);

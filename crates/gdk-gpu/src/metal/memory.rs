@@ -1888,6 +1888,13 @@ fn unwrap_len_in(
 const USE_SLOTS: usize = 65536;
 static PAGE_USED: [AtomicU32; USE_SLOTS] = [const { AtomicU32::new(0) }; USE_SLOTS];
 
+thread_local! {
+    /// Last `(stamp, first_page, end_page)` stamped by [`note_page_used`] on
+    /// this thread so repeated descriptor references to the same large buffer
+    /// within one frame skip redundant scans of `PAGE_USED`.
+    static LAST_PAGE_USED: std::cell::Cell<(u32, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
 #[inline]
 fn note_page_used(va: u64, len: u64) {
     if !cold_unresident_enabled() {
@@ -1896,8 +1903,79 @@ fn note_page_used(va: u64, len: u64) {
     let stamp = (crate::frame::current() as u32).max(1);
     let first = va >> 16;
     let last = va.saturating_add(len.max(1) - 1) >> 16;
-    for page in first..=last.min(first.saturating_add(4095)) {
-        PAGE_USED[page as usize & (USE_SLOTS - 1)].store(stamp, Ordering::Relaxed);
+    let end = last.min(first.saturating_add(4095));
+    if LAST_PAGE_USED.with(|c| c.get() == (stamp, first, end)) {
+        return;
+    }
+    LAST_PAGE_USED.with(|c| c.set((stamp, first, end)));
+    // Every wrap eligible for `cold_unresident_pass` is at least `COLD_MIN_LEN`
+    // (1 MiB = 16 pages of 64 KiB), and any single hot page within a wrap keeps
+    // it resident. Stepping by `COLD_MIN_LEN >> 16` (plus `end`) guarantees we
+    // stamp at least one page in every overlapped eligible wrap with ~16x fewer
+    // iterations, and checking before storing avoids MESI write-invalidation
+    // storms across concurrent descriptor-sync workers.
+    const STEP_PAGES: u64 = (COLD_MIN_LEN >> 16) as u64;
+    let mut page = first;
+    loop {
+        let slot = &PAGE_USED[page as usize & (USE_SLOTS - 1)];
+        if slot.load(Ordering::Relaxed) != stamp {
+            slot.store(stamp, Ordering::Relaxed);
+        }
+        if page >= end {
+            break;
+        }
+        page = page.saturating_add(STEP_PAGES).min(end);
+    }
+}
+
+/// Lock-free membership filter for `COLD_OUT` handles: covers handle ids
+/// `< COLD_BIT_WORDS * 64` (262,144 handles) with a direct bitset and tracks
+/// any higher ids in `overflow` so hot `ensure_resident` calls never acquire
+/// `COLD_OUT`'s mutex while cold wraps are out of residency.
+const COLD_BIT_WORDS: usize = 4096;
+const COLD_BIT_LIMIT: u64 = (COLD_BIT_WORDS * 64) as u64;
+
+struct ColdBits {
+    words: [AtomicU64; COLD_BIT_WORDS],
+    overflow: AtomicUsize,
+}
+
+impl ColdBits {
+    const fn new() -> Self {
+        Self {
+            words: [const { AtomicU64::new(0) }; COLD_BIT_WORDS],
+            overflow: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn may_contain(&self, handle: Handle) -> bool {
+        if handle < COLD_BIT_LIMIT {
+            let idx = (handle >> 6) as usize;
+            (self.words[idx].load(Ordering::Acquire) & (1u64 << (handle & 63))) != 0
+        } else {
+            self.overflow.load(Ordering::Acquire) > 0
+        }
+    }
+
+    #[inline]
+    fn insert(&self, handle: Handle) {
+        if handle < COLD_BIT_LIMIT {
+            let idx = (handle >> 6) as usize;
+            self.words[idx].fetch_or(1u64 << (handle & 63), Ordering::Release);
+        } else {
+            self.overflow.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn remove(&self, handle: Handle) {
+        if handle < COLD_BIT_LIMIT {
+            let idx = (handle >> 6) as usize;
+            self.words[idx].fetch_and(!(1u64 << (handle & 63)), Ordering::Release);
+        } else {
+            self.overflow.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
@@ -1905,6 +1983,7 @@ fn note_page_used(va: u64, len: u64) {
 /// so macOS can compress/reclaim untouched title memory on tight-RAM hosts.
 static COLD_OUT: Mutex<Option<std::collections::HashMap<Handle, usize>>> = Mutex::new(None);
 static COLD_OUT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static COLD_OUT_BITS: ColdBits = ColdBits::new();
 static COLD_BACK: AtomicU64 = AtomicU64::new(0);
 const COLD_FRAMES: u32 = 300;
 const COLD_MIN_LEN: usize = 1 << 20;
@@ -1929,7 +2008,7 @@ fn cold_unresident_enabled() -> bool {
 
 #[inline]
 fn ensure_resident(handle: Handle) {
-    ensure_resident_with(handle, &COLD_OUT, &COLD_OUT_COUNT, &COLD_BACK, |handle| {
+    ensure_resident_with(handle, &COLD_OUT, &COLD_OUT_COUNT, Some(&COLD_OUT_BITS), &COLD_BACK, |handle| {
         if let Some(m) = super::metal() {
             m.set_resident(handle, true);
         }
@@ -1940,10 +2019,16 @@ fn ensure_resident_with(
     handle: Handle,
     cold_out: &Mutex<Option<std::collections::HashMap<Handle, usize>>>,
     count: &AtomicUsize,
+    bits: Option<&ColdBits>,
     back: &AtomicU64,
     restore: impl FnOnce(Handle),
 ) {
     if count.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if let Some(bits) = bits
+        && !bits.may_contain(handle)
+    {
         return;
     }
     let mut guard = cold_out.lock().unwrap_or_else(|e| e.into_inner());
@@ -1951,11 +2036,14 @@ fn ensure_resident_with(
     if !map.contains_key(&handle) {
         return;
     }
-    // Keep the marker and count visible while Metal is restoring residency.
-    // Another translation must not take the fast path or reuse this handle
-    // until the bridge call has returned.
+    // Keep the marker, bitset entry, and count visible while Metal is restoring
+    // residency. Another translation must not take the fast path or reuse this
+    // handle until the bridge call has returned.
     restore(handle);
     if map.remove(&handle).is_some() {
+        if let Some(bits) = bits {
+            bits.remove(handle);
+        }
         count.fetch_sub(1, Ordering::Release);
         back.fetch_add(1, Ordering::Relaxed);
     }
@@ -2039,6 +2127,7 @@ fn cold_unresident_pass(frame: u64) {
                         && frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) >= u64::from(COLD_FRAMES)
                 });
             if still_cold && out.insert(h, len).is_none() {
+                COLD_OUT_BITS.insert(h);
                 COLD_OUT_COUNT.fetch_add(1, Ordering::Release);
                 m.set_resident(h, false);
                 added += 1;
@@ -2527,6 +2616,7 @@ pub(crate) fn bury_view(handle: super::Handle) {
 /// Releases a wrap or span once no list may still name it.
 fn bury_wrap(w: &Wrap) {
     if COLD_OUT_COUNT.load(Ordering::Acquire) > 0
+        && COLD_OUT_BITS.may_contain(w.handle)
         && COLD_OUT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2534,6 +2624,7 @@ fn bury_wrap(w: &Wrap) {
             .and_then(|m| m.remove(&w.handle))
             .is_some()
     {
+        COLD_OUT_BITS.remove(w.handle);
         COLD_OUT_COUNT.fetch_sub(1, Ordering::Release);
     }
     bury(w.handle);
@@ -3402,7 +3493,7 @@ mod tests {
         }
 
         fn ensure(&self, handle: Handle, restore: impl FnOnce(Handle)) {
-            ensure_resident_with(handle, &self.out, &self.count, &self.back, restore);
+            ensure_resident_with(handle, &self.out, &self.count, None, &self.back, restore);
         }
     }
 

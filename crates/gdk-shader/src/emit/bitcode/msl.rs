@@ -168,6 +168,30 @@ impl MslTy {
     }
 }
 
+/// Prepends an `MSL_RC_SPEC` root-constant specialization prologue to a Direct
+/// MSL compute shader emitted by [`emit_compute_msl`], constant-folding the
+/// specified `(byte_off, value)` inline root-constant dwords at compile time
+/// while keeping all other `root_args` reads dynamic.
+pub fn specialize_msl_root_constants(msl: &str, dwords: &[(u32, u32)]) -> Option<String> {
+    if dwords.is_empty() || !msl.contains("#ifndef MSL_RC_SPEC") {
+        return None;
+    }
+    let marker = "using namespace metal;\n";
+    let pos = msl.find(marker)? + marker.len();
+    let mut out = String::with_capacity(msl.len() + 256 + dwords.len() * 44);
+    out.push_str(&msl[..pos]);
+    out.push_str("#define MSL_RC_SPEC 1\n");
+    out.push_str("static inline uint msl_rc_u32(constant uchar *root_args, uint byte_off) {\n");
+    out.push_str("    switch (byte_off) {\n");
+    for &(off, val) in dwords {
+        let _ = writeln!(out, "        case {off}u: return 0x{val:08x}u;");
+    }
+    out.push_str("        default: return *reinterpret_cast<constant uint*>(root_args + byte_off);\n");
+    out.push_str("    }\n}\n");
+    out.push_str(&msl[pos..]);
+    Some(out)
+}
+
 /// Emit MSL 3.2 source for a compute `bitcode::Module`.
 /// Returns `Err(reason)` if any instruction or intrinsic is not yet supported,
 /// allowing the caller to fall back cleanly to DXIL + `metal-shaderconverter`.
@@ -277,6 +301,8 @@ struct Emitter<'a> {
     hoisted: HashSet<u32>,
     /// Tracked handles for `dx.types.Handle` instructions.
     handles: HashMap<u32, HandleInfo>,
+    /// `MslTy::Handle` instructions (`Select`/`Phi`) lowered as runtime `uint` heap indices.
+    handle_idx_vals: HashSet<u32>,
     /// Per-block cache of emitted `(ptr, sz, is_root)` for buffer handles so
     /// repeated loads/stores in the same block reuse one `view_heap` fetch.
     buf_ptr_cache: HashMap<u32, (String, String, bool)>,
@@ -350,6 +376,7 @@ impl<'a> Emitter<'a> {
             inst_block,
             hoisted: HashSet::new(),
             handles: HashMap::new(),
+            handle_idx_vals: HashSet::new(),
             buf_ptr_cache: HashMap::new(),
             geps: HashMap::new(),
             ray_queries: HashMap::new(),
@@ -449,13 +476,17 @@ impl<'a> Emitter<'a> {
     /// Pre-pass: track handles, GEPs, cross-block values, and system value requirements.
     fn analyze(&mut self) -> Result<(), &'static str> {
         let rpo = self.rpo.clone();
+        let mut pending_handle_phis: Vec<(usize, u32)> = Vec::new();
+        let mut pending_handle_selects: Vec<(usize, u32)> = Vec::new();
+        let mut pending_annotates: Vec<(u32, u32, Option<V>)> = Vec::new();
         // First pass: resolve handles and GEPs in RPO order, plus detect hoisted values.
         for &b in &rpo {
             let blk = &self.m.blocks[b];
             for &id in &blk.phis {
                 let mty = self.classify_ty(self.m.insts[id as usize].ty);
                 if mty == MslTy::Handle {
-                    return Err("phi_handle");
+                    pending_handle_phis.push((b, id));
+                    continue;
                 }
                 if mty == MslTy::Ptr {
                     return Err("phi_ptr");
@@ -484,11 +515,13 @@ impl<'a> Emitter<'a> {
                     }
                     Op::Select(c, t, f) => {
                         if self.classify_ty(inst.ty) == MslTy::Handle {
-                            return Err("select_handle");
+                            self.note_use_in(*c, b);
+                            pending_handle_selects.push((b, id));
+                        } else {
+                            self.note_use_in(*c, b);
+                            self.note_use_in(*t, b);
+                            self.note_use_in(*f, b);
                         }
-                        self.note_use_in(*c, b);
-                        self.note_use_in(*t, b);
-                        self.note_use_in(*f, b);
                     }
                     Op::Gep(_, base, idxs) => {
                         let V::Global(g) = *base else {
@@ -553,11 +586,14 @@ impl<'a> Emitter<'a> {
                                 let V::Inst(hid) = *args.get(1).ok_or("annotate_args")? else {
                                     return Err("annotate_non_inst");
                                 };
-                                let mut info = self.handles.get(&hid).ok_or("annotate_unknown_handle")?.clone();
-                                let (p0, p1) = self.parse_res_props(args.get(2).copied())?;
-                                info.props0 = p0;
-                                info.props1 = p1;
-                                self.handles.insert(id, info);
+                                if let Some(mut info) = self.handles.get(&hid).cloned() {
+                                    let (p0, p1) = self.parse_res_props(args.get(2).copied())?;
+                                    info.props0 = p0;
+                                    info.props1 = p1;
+                                    self.handles.insert(id, info);
+                                } else {
+                                    pending_annotates.push((id, hid, args.get(2).copied()));
+                                }
                             }
                             93 => self.need_tid = true,
                             94 => self.need_gid = true,
@@ -585,6 +621,131 @@ impl<'a> Emitter<'a> {
             }
             if let Some(Term::CondBr(cond, _, _)) = blk.term {
                 self.note_use_in(cond, b);
+            }
+        }
+        // Resolve bindless heap-handle Selects, Phis, and any dependent annotateHandles.
+        if !pending_handle_phis.is_empty() || !pending_handle_selects.is_empty() || !pending_annotates.is_empty() {
+            for _ in 0..8 {
+                let mut changed = false;
+                let mut i = 0;
+                while i < pending_handle_selects.len() {
+                    let (b, id) = pending_handle_selects[i];
+                    let Op::Select(_, t, f) = self.m.insts[id as usize].op else {
+                        return Err("select_handle");
+                    };
+                    let (V::Inst(tid), V::Inst(fid)) = (t, f) else {
+                        return Err("select_handle");
+                    };
+                    if let (Some(ht), Some(hf)) = (self.handles.get(&tid).cloned(), self.handles.get(&fid).cloned()) {
+                        let (HandleOrigin::Heap { idx: it, is_sampler: st }, HandleOrigin::Heap { idx: if_, is_sampler: sf }) =
+                            (ht.origin, hf.origin)
+                        else {
+                            return Err("select_handle");
+                        };
+                        if st != sf || ht.props0 != hf.props0 || ht.props1 != hf.props1 {
+                            return Err("select_handle");
+                        }
+                        self.note_use_in(it, b);
+                        self.note_use_in(if_, b);
+                        self.hoisted.insert(id);
+                        self.handle_idx_vals.insert(id);
+                        self.handles.insert(
+                            id,
+                            HandleInfo {
+                                origin: HandleOrigin::Heap { idx: V::Inst(id), is_sampler: st },
+                                props0: ht.props0,
+                                props1: ht.props1,
+                            },
+                        );
+                        pending_handle_selects.swap_remove(i);
+                        changed = true;
+                    } else {
+                        i += 1;
+                    }
+                }
+                let mut i = 0;
+                while i < pending_handle_phis.len() {
+                    let (_, id) = pending_handle_phis[i];
+                    let Op::Phi(ref entries) = self.m.insts[id as usize].op else {
+                        return Err("phi_handle");
+                    };
+                    let entries = entries.clone();
+                    let mut common: Option<(bool, u32, u32)> = None;
+                    let mut all_ready = true;
+                    let mut incoming_idxs: Vec<(V, usize)> = Vec::new();
+                    for &(v, pred_bb) in &entries {
+                        if !self.block_id.contains_key(&pred_bb) || v == V::Inst(id) {
+                            continue;
+                        }
+                        let V::Inst(oid) = v else {
+                            return Err("phi_handle");
+                        };
+                        let Some(info) = self.handles.get(&oid) else {
+                            all_ready = false;
+                            break;
+                        };
+                        let HandleOrigin::Heap { idx, is_sampler } = info.origin else {
+                            return Err("phi_handle");
+                        };
+                        let sig = (is_sampler, info.props0, info.props1);
+                        if let Some(prev) = common {
+                            if prev != sig {
+                                return Err("phi_handle");
+                            }
+                        } else {
+                            common = Some(sig);
+                        }
+                        incoming_idxs.push((idx, pred_bb));
+                    }
+                    if all_ready && let Some((is_sampler, props0, props1)) = common {
+                        for (idx, pred_bb) in incoming_idxs {
+                            self.note_use_in(idx, pred_bb);
+                            if let V::Inst(iid) = idx {
+                                self.hoisted.insert(iid);
+                            }
+                        }
+                        self.hoisted.insert(id);
+                        self.handle_idx_vals.insert(id);
+                        self.handles.insert(
+                            id,
+                            HandleInfo {
+                                origin: HandleOrigin::Heap { idx: V::Inst(id), is_sampler },
+                                props0,
+                                props1,
+                            },
+                        );
+                        pending_handle_phis.swap_remove(i);
+                        changed = true;
+                    } else {
+                        i += 1;
+                    }
+                }
+                let mut i = 0;
+                while i < pending_annotates.len() {
+                    let (id, hid, props_v) = pending_annotates[i];
+                    if let Some(mut info) = self.handles.get(&hid).cloned() {
+                        let (p0, p1) = self.parse_res_props(props_v)?;
+                        info.props0 = p0;
+                        info.props1 = p1;
+                        self.handles.insert(id, info);
+                        pending_annotates.swap_remove(i);
+                        changed = true;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            if !pending_handle_phis.is_empty() {
+                return Err("phi_handle");
+            }
+            if !pending_handle_selects.is_empty() {
+                return Err("select_handle");
+            }
+            if !pending_annotates.is_empty() {
+                return Err("annotate_unknown_handle");
             }
         }
         // Any GEP whose index is used across blocks must hoist that index.
@@ -1437,6 +1598,9 @@ static inline uint msl_f32_to_f16(float x) {\n\
 }\n\
 static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x & 0xffffu))); }\n\
 static inline uint msl_half_to_u16(half h) { uint u = uint(as_type<ushort>(h)); return isnan(h) ? ((u & 0x8000u) | 0x7e00u) : u; }\n\
+#ifndef MSL_RC_SPEC\n\
+static inline uint msl_rc_u32(constant uchar *root_args, uint byte_off) { return *reinterpret_cast<constant uint*>(root_args + byte_off); }\n\
+#endif\n\
 \n",
         );
         if self.need_raytracing {
@@ -1585,6 +1749,10 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
             if self.ray_queries.contains_key(&id) {
                 continue;
             }
+            if self.handle_idx_vals.contains(&id) {
+                let _ = writeln!(self.out, "    uint v{id} = 0u;");
+                continue;
+            }
             if self.half_vals.contains(&id) {
                 let _ = writeln!(self.out, "    half v{id} = 0.0h;");
                 continue;
@@ -1668,6 +1836,8 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
     fn bind_lhs(&self, id: u32, mty: MslTy, ind: &str) -> Result<String, &'static str> {
         if self.hoisted.contains(&id) {
             Ok(format!("{ind}v{id}"))
+        } else if self.handle_idx_vals.contains(&id) {
+            Ok(format!("{ind}uint v{id}"))
         } else if self.half_vals.contains(&id) {
             Ok(format!("{ind}half v{id}"))
         } else {
@@ -1915,7 +2085,15 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
                 Op::Select(cond, t, f) => {
                     let lhs = self.bind_lhs(id, mty, ind)?;
                     let ec = self.val_expr(cond)?;
-                    let (et, ef) = if self.half_vals.contains(&id) {
+                    let (et, ef) = if self.handle_idx_vals.contains(&id) {
+                        let HandleOrigin::Heap { idx: it, .. } = self.handle_of(t)?.origin else {
+                            return Err("select_handle");
+                        };
+                        let HandleOrigin::Heap { idx: if_, .. } = self.handle_of(f)?.origin else {
+                            return Err("select_handle");
+                        };
+                        (self.val_expr(it)?, self.val_expr(if_)?)
+                    } else if self.half_vals.contains(&id) {
                         (self.half_expr(t)?, self.half_expr(f)?)
                     } else {
                         (self.val_expr(t)?, self.val_expr(f)?)
@@ -2039,29 +2217,45 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
         if phis.is_empty() {
             return Ok(());
         }
-        let mut moves: Vec<(u32, MslTy, bool, String)> = Vec::new();
+        let mut moves: Vec<(u32, MslTy, bool, bool, String)> = Vec::new();
         for pid in phis {
             let mty = self.classify_ty(self.m.insts[pid as usize].ty);
             let is_half = self.half_vals.contains(&pid);
+            let is_hidx = self.handle_idx_vals.contains(&pid);
             if let Op::Phi(entries) = &self.m.insts[pid as usize].op {
                 if let Some(&(v, _)) = entries.iter().find(|&&(_, bb)| bb == src) {
                     if v != V::Inst(pid) {
-                        let expr = if is_half { self.half_expr(v)? } else { self.val_expr(v)? };
-                        moves.push((pid, mty, is_half, expr));
+                        let expr = if is_hidx {
+                            let HandleOrigin::Heap { idx, .. } = self.handle_of(v)?.origin else {
+                                return Err("phi_handle");
+                            };
+                            self.val_expr(idx)?
+                        } else if is_half {
+                            self.half_expr(v)?
+                        } else {
+                            self.val_expr(v)?
+                        };
+                        moves.push((pid, mty, is_half, is_hidx, expr));
                     }
                 }
             }
         }
         if moves.len() <= 1 {
-            for (pid, _, _, expr) in moves {
+            for (pid, _, _, _, expr) in moves {
                 let _ = writeln!(self.out, "{ind}v{pid} = {expr};");
             }
         } else {
             // Evaluate all RHS into temporaries first so cyclic PHIs are exact.
             let mut tmps = Vec::with_capacity(moves.len());
-            for (pid, mty, is_half, expr) in moves {
+            for (pid, mty, is_half, is_hidx, expr) in moves {
                 let t = self.next_tmp();
-                let ct = if is_half { "half" } else { mty.c_type().ok_or("phi_tmp_ty")? };
+                let ct = if is_hidx {
+                    "uint"
+                } else if is_half {
+                    "half"
+                } else {
+                    mty.c_type().ok_or("phi_tmp_ty")?
+                };
                 let _ = writeln!(self.out, "{ind}{ct} _p{t} = {expr};");
                 tmps.push((pid, t));
             }
@@ -2530,62 +2724,63 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
             59 => {
                 let h = self.handle_of(args[1])?.clone();
                 let erow = self.val_expr(args[2])?;
-                let HandleOrigin::Root { space, reg, class } = h.origin else {
-                    return Err("cbuf_non_root");
-                };
-                let bind = self.map.bindings.get(&(space, reg, class)).copied().ok_or("cbuf_missing_bind")?;
                 let lhs = self.bind_lhs(id, MslTy::U32x4, ind)?;
-                match bind {
-                    MslRootBind::UserData { byte_off, dwords } => {
-                        if let Some(row) = self.const_u32(args[2]) {
-                            let base_dw = row.saturating_mul(4);
-                            if base_dw + 4 <= dwords {
-                                let off = byte_off + base_dw * 4;
-                                let _ = writeln!(
-                                    self.out,
-                                    "{lhs} = uint4(*reinterpret_cast<constant packed_uint4*>(root_args + {off}u));"
-                                );
-                            } else {
-                                let t = self.next_tmp();
-                                let _ = writeln!(
-                                    self.out,
-                                    "{ind}constant uint *_cp{t} = reinterpret_cast<constant uint*>(root_args + {byte_off}u);"
-                                );
-                                let c = |k: u32| {
-                                    if base_dw + k < dwords {
-                                        format!("_cp{t}[{}u]", base_dw + k)
-                                    } else {
-                                        "0u".into()
-                                    }
-                                };
-                                let _ = writeln!(self.out, "{lhs} = uint4({}, {}, {}, {});", c(0), c(1), c(2), c(3));
-                            }
-                        } else {
-                            let t = self.next_tmp();
-                            let _ = writeln!(self.out, "{ind}uint _cr{t} = ({erow}) * 4u;");
+                match h.origin {
+                    HandleOrigin::Heap { is_sampler: false, .. } => {
+                        let (ptr, sz, is_root) = self.emit_buf_ptr(args[1], &h, ind, false)?;
+                        let t = self.next_tmp();
+                        let _ = writeln!(self.out, "{ind}ulong _co{t} = ulong({erow}) * 16ull;");
+                        if is_root {
                             let _ = writeln!(
                                 self.out,
-                                "{ind}constant uint *_cp{t} = reinterpret_cast<constant uint*>(root_args + {byte_off}u);"
+                                "{lhs} = ({ptr} != 0ull) ? uint4(*reinterpret_cast<const device packed_uint4*>({ptr} + _co{t})) : uint4(0u);"
                             );
+                        } else {
                             let _ = writeln!(
                                 self.out,
-                                "{lhs} = uint4((_cr{t} + 0u < {dwords}u) ? _cp{t}[_cr{t} + 0u] : 0u, \
-                                 (_cr{t} + 1u < {dwords}u) ? _cp{t}[_cr{t} + 1u] : 0u, \
-                                 (_cr{t} + 2u < {dwords}u) ? _cp{t}[_cr{t} + 2u] : 0u, \
-                                 (_cr{t} + 3u < {dwords}u) ? _cp{t}[_cr{t} + 3u] : 0u);"
+                                "{lhs} = ({ptr} != 0ull && _co{t} + 16ull <= ulong({sz})) ? uint4(*reinterpret_cast<const device packed_uint4*>({ptr} + _co{t})) : uint4(0u);"
                             );
                         }
                     }
-                    MslRootBind::RootPtr { byte_off } => {
-                        let t = self.next_tmp();
-                        let _ = writeln!(
-                            self.out,
-                            "{ind}ulong _ca{t} = *reinterpret_cast<constant ulong*>(root_args + {byte_off}u);"
-                        );
-                        let _ = writeln!(
-                            self.out,
-                            "{lhs} = (_ca{t} != 0ull) ? reinterpret_cast<constant uint4*>(_ca{t})[{erow}] : uint4(0u);"
-                        );
+                    HandleOrigin::Heap { is_sampler: true, .. } => return Err("cbuf_on_sampler_heap"),
+                    HandleOrigin::Root { space, reg, class } => {
+                        let bind = self.map.bindings.get(&(space, reg, class)).copied().ok_or("cbuf_missing_bind")?;
+                        match bind {
+                            MslRootBind::UserData { byte_off, dwords } => {
+                                if let Some(row) = self.const_u32(args[2]) {
+                                    let base_dw = row.saturating_mul(4);
+                                    let c = |k: u32| {
+                                        if base_dw + k < dwords {
+                                            format!("msl_rc_u32(root_args, {}u)", byte_off + (base_dw + k) * 4)
+                                        } else {
+                                            "0u".into()
+                                        }
+                                    };
+                                    let _ = writeln!(self.out, "{lhs} = uint4({}, {}, {}, {});", c(0), c(1), c(2), c(3));
+                                } else {
+                                    let t = self.next_tmp();
+                                    let _ = writeln!(self.out, "{ind}uint _cr{t} = ({erow}) * 4u;");
+                                    let _ = writeln!(
+                                        self.out,
+                                        "{lhs} = uint4((_cr{t} + 0u < {dwords}u) ? msl_rc_u32(root_args, {byte_off}u + (_cr{t} + 0u) * 4u) : 0u, \
+                                         (_cr{t} + 1u < {dwords}u) ? msl_rc_u32(root_args, {byte_off}u + (_cr{t} + 1u) * 4u) : 0u, \
+                                         (_cr{t} + 2u < {dwords}u) ? msl_rc_u32(root_args, {byte_off}u + (_cr{t} + 2u) * 4u) : 0u, \
+                                         (_cr{t} + 3u < {dwords}u) ? msl_rc_u32(root_args, {byte_off}u + (_cr{t} + 3u) * 4u) : 0u);"
+                                    );
+                                }
+                            }
+                            MslRootBind::RootPtr { byte_off } => {
+                                let t = self.next_tmp();
+                                let _ = writeln!(
+                                    self.out,
+                                    "{ind}ulong _ca{t} = *reinterpret_cast<constant ulong*>(root_args + {byte_off}u);"
+                                );
+                                let _ = writeln!(
+                                    self.out,
+                                    "{lhs} = (_ca{t} != 0ull) ? reinterpret_cast<constant uint4*>(_ca{t})[{erow}] : uint4(0u);"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -3095,13 +3290,10 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
             // --- Helper lane (always false in compute) ---
             221 => self.emit_simple(id, MslTy::Bool, ind, "false".into())?,
 
-            // --- Sample / SampleBias (in compute, explicit level(0.0f) / bias) ---
+            // --- Sample / SampleBias (in compute, explicit level(0.0f) / bias, optional clamp) ---
             60 | 61 => {
                 // args: [60/61, tex_h, samp_h, c0, c1, c2, c3, off0, off1, off2, (bias if 61), clamp]
                 let clamp_arg = if opcode == 61 { args.get(11) } else { args.get(10) };
-                if clamp_arg.is_some_and(|&v| !self.is_undef(v)) {
-                    return Err("sample_clamp");
-                }
                 let h = self.handle_of(args[1])?.clone();
                 let sh = self.handle_of(args[2])?.clone();
                 let (tex, kind, _) = self.emit_tex_expr(&h, "sample", false)?;
@@ -3110,10 +3302,17 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
                 let c1 = if self.is_undef(args[4]) { "0.0f".into() } else { self.val_expr(args[4])? };
                 let c2 = if self.is_undef(args[5]) { "0.0f".into() } else { self.val_expr(args[5])? };
                 let c3 = if self.is_undef(args[6]) { "0.0f".into() } else { self.val_expr(args[6])? };
-                let lod = if opcode == 61 && !self.is_undef(args[10]) {
+                let base_lod = if opcode == 61 && !self.is_undef(args[10]) {
                     self.val_expr(args[10])?
                 } else {
                     "0.0f".into()
+                };
+                let lod = if let Some(&cl_v) = clamp_arg
+                    && !self.is_undef(cl_v)
+                {
+                    format!("fmax({base_lod}, {})", self.val_expr(cl_v)?)
+                } else {
+                    base_lod
                 };
                 let has_off = !self.is_undef(args[7]) || !self.is_undef(args[8]) || !self.is_undef(args[9]);
                 let o0 = if self.is_undef(args[7]) { "0".into() } else { format!("int({})", self.val_expr(args[7])?) };
@@ -3180,6 +3379,7 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
                 let c0 = self.val_expr(args[3])?;
                 let c1 = if self.is_undef(args[4]) { "0.0f".into() } else { self.val_expr(args[4])? };
                 let c2 = if self.is_undef(args[5]) { "0.0f".into() } else { self.val_expr(args[5])? };
+                let c3 = if self.is_undef(args[6]) { "0.0f".into() } else { self.val_expr(args[6])? };
                 let dx0 = self.val_expr(args[10])?;
                 let dx1 = if self.is_undef(args[11]) { "0.0f".into() } else { self.val_expr(args[11])? };
                 let dx2 = if self.is_undef(args[12]) { "0.0f".into() } else { self.val_expr(args[12])? };
@@ -3187,15 +3387,31 @@ static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) 
                 let dy1 = if self.is_undef(args[14]) { "0.0f".into() } else { self.val_expr(args[14])? };
                 let dy2 = if self.is_undef(args[15]) { "0.0f".into() } else { self.val_expr(args[15])? };
                 let has_off = !self.is_undef(args[7]) || !self.is_undef(args[8]) || !self.is_undef(args[9]);
-                let has_clamp = !self.is_undef(args[16]);
-                if has_off || has_clamp {
-                    return Err("sample_grad_off_or_clamp");
-                }
+                let off_const = |v: V| -> Result<i64, &'static str> {
+                    if self.is_undef(v) {
+                        Ok(0)
+                    } else {
+                        self.const_i64(v).ok_or("sample_grad_dyn_off")
+                    }
+                };
+                let (o0, o1, o2) = if has_off {
+                    (off_const(args[7])?, off_const(args[8])?, off_const(args[9])?)
+                } else {
+                    (0, 0, 0)
+                };
+                let clamp_suffix = if args.get(16).is_some_and(|&v| !self.is_undef(v)) {
+                    format!(", min_lod_clamp({})", self.val_expr(args[16])?)
+                } else {
+                    String::new()
+                };
+                let off2_suffix = if has_off { format!(", int2({o0}, {o1})") } else { String::new() };
+                let off3_suffix = if has_off { format!(", int3({o0}, {o1}, {o2})") } else { String::new() };
                 let call = match kind {
-                    2 => format!("{tex}.sample({samp}, float2({c0}, {c1}), gradient2d(float2({dx0}, {dx1}), float2({dy0}, {dy1})))"),
-                    4 => format!("{tex}.sample({samp}, float3({c0}, {c1}, {c2}), gradient3d(float3({dx0}, {dx1}, {dx2}), float3({dy0}, {dy1}, {dy2})))"),
-                    5 => format!("{tex}.sample({samp}, float3({c0}, {c1}, {c2}), gradientcube(float3({dx0}, {dx1}, {dx2}), float3({dy0}, {dy1}, {dy2})))"),
-                    7 => format!("{tex}.sample({samp}, float2({c0}, {c1}), uint(max(0, int(rint({c2})))), gradient2d(float2({dx0}, {dx1}), float2({dy0}, {dy1})))"),
+                    2 => format!("{tex}.sample({samp}, float2({c0}, {c1}), gradient2d(float2({dx0}, {dx1}), float2({dy0}, {dy1})){clamp_suffix}{off2_suffix})"),
+                    4 => format!("{tex}.sample({samp}, float3({c0}, {c1}, {c2}), gradient3d(float3({dx0}, {dx1}, {dx2}), float3({dy0}, {dy1}, {dy2})){clamp_suffix}{off3_suffix})"),
+                    5 if !has_off => format!("{tex}.sample({samp}, float3({c0}, {c1}, {c2}), gradientcube(float3({dx0}, {dx1}, {dx2}), float3({dy0}, {dy1}, {dy2})){clamp_suffix})"),
+                    7 => format!("{tex}.sample({samp}, float2({c0}, {c1}), uint(max(0, int(rint({c2})))), gradient2d(float2({dx0}, {dx1}), float2({dy0}, {dy1})){clamp_suffix}{off2_suffix})"),
+                    9 if !has_off => format!("{tex}.sample({samp}, float3({c0}, {c1}, {c2}), uint(max(0, int(rint({c3})))), gradientcube(float3({dx0}, {dx1}, {dx2}), float3({dy0}, {dy1}, {dy2})){clamp_suffix})"),
                     _ => return Err("sample_grad_kind"),
                 };
                 let lhs = self.bind_lhs(id, MslTy::F32x4S, ind)?;
@@ -3924,6 +4140,127 @@ mod tests {
         assert!(msl.contains("half v"), "expected native half registers:\n{msl}");
         assert!(msl.contains("as_type<half>(ushort("), "expected direct half unpack:\n{msl}");
         assert!(msl.contains("msl_half_to_u16(") || msl.contains("uint(as_type<ushort>(v"), "expected direct half repack:\n{msl}");
+    }
+
+    #[test]
+    fn handle_select_phi_heap_cbuf_sample_clamp_grad_and_rc_spec_emit_msl() {
+        use super::super::Attr;
+        let mut m = Module::default();
+        let void = m.void();
+        let i1 = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let i8_ptr = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![i8_ptr]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let resret_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let cbret_i32 = m.named_struct("dx.types.CBufRet.i32", vec![i32t, i32t, i32t, i32t]);
+
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let ty_tid = m.func_ty(i32t, vec![i32t, i32t]);
+        let f_tid = m.function("dx.op.threadId.i32", ty_tid, Some(Attr::ReadNone), false);
+        let ty_heap = m.func_ty(handle_ty, vec![i32t, i32t, i1, i1]);
+        let f_heap = m.function("dx.op.createHandleFromHeap", ty_heap, Some(Attr::ReadNone), false);
+        let ty_ann = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        let f_ann = m.function("dx.op.annotateHandle", ty_ann, Some(Attr::ReadNone), false);
+        let ty_cb = m.func_ty(cbret_i32, vec![i32t, handle_ty, i32t]);
+        let f_cb = m.function("dx.op.cbufferLoadLegacy.i32", ty_cb, Some(Attr::ReadOnly), false);
+        let ty_sample = m.func_ty(
+            resret_f32,
+            vec![i32t, handle_ty, handle_ty, f32t, f32t, f32t, f32t, i32t, i32t, i32t, f32t],
+        );
+        let f_sample = m.function("dx.op.sample.f32", ty_sample, Some(Attr::ReadOnly), false);
+        let ty_grad = m.func_ty(
+            resret_f32,
+            vec![
+                i32t, handle_ty, handle_ty, f32t, f32t, f32t, f32t, i32t, i32t, i32t, f32t, f32t, f32t, f32t, f32t,
+                f32t, f32t,
+            ],
+        );
+        let f_grad = m.function("dx.op.sampleGrad.f32", ty_grad, Some(Attr::ReadOnly), false);
+
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let b2 = m.new_block();
+        let b3 = m.new_block();
+
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let two = m.i32(2);
+        let c_false = m.bool(false);
+        let c_true = m.bool(true);
+        let op93 = m.i32(93);
+        let op218 = m.i32(218);
+        let op216 = m.i32(216);
+        let tid = m.call(b0, f_tid, vec![op93, zero]);
+        let cond = m.cmp(b0, pred::EQ, tid, zero);
+
+        // Select between two heap texture handles + Phi across b1/b2 -> b3.
+        let ht0 = m.call(b0, f_heap, vec![op218, zero, c_false, c_false]);
+        let ht1 = m.call(b0, f_heap, vec![op218, one, c_false, c_false]);
+        let hsel = m.select(b0, cond, ht0, ht1);
+        let hsamp = m.call(b0, f_heap, vec![op218, zero, c_true, c_false]);
+        let hcb_heap = m.call(b0, f_heap, vec![op218, two, c_false, c_false]);
+        let c_tex_p0 = m.i32(2); // Texture2D
+        let c_tex_p1 = m.i32(9); // f32
+        let p_tex = m.aggregate(props_ty, &[c_tex_p0, c_tex_p1]);
+        let c_samp_p0 = m.i32(14);
+        let p_samp = m.aggregate(props_ty, &[c_samp_p0, zero]);
+        let c_cb_p0 = m.i32(13);
+        let p_cb = m.aggregate(props_ty, &[c_cb_p0, zero]);
+        let h_tex_sel = m.call(b0, f_ann, vec![op216, hsel, p_tex]);
+        let h_samp_a = m.call(b0, f_ann, vec![op216, hsamp, p_samp]);
+        let h_cb_a = m.call(b0, f_ann, vec![op216, hcb_heap, p_cb]);
+        let op59 = m.i32(59);
+        let _cbv = m.call(b0, f_cb, vec![op59, h_cb_a, zero]);
+        m.terminate(b0, Term::CondBr(cond, b1, b2));
+
+        let h_b1 = m.call(b1, f_heap, vec![op218, zero, c_false, c_false]);
+        let h_b1a = m.call(b1, f_ann, vec![op216, h_b1, p_tex]);
+        m.terminate(b1, Term::Br(b3));
+
+        let h_b2 = m.call(b2, f_heap, vec![op218, one, c_false, c_false]);
+        let h_b2a = m.call(b2, f_ann, vec![op216, h_b2, p_tex]);
+        m.terminate(b2, Term::Br(b3));
+
+        let h_phi = m.phi(b3, handle_ty);
+        m.set_phi(h_phi, vec![(h_b1a, b1), (h_b2a, b2)]);
+        let uf32 = m.undef(f32t);
+        let ui32 = m.undef(i32t);
+        let f_half = m.f32(0.5f32.to_bits());
+        let f_one = m.f32(1.0f32.to_bits());
+        let f_tenth = m.f32(0.1f32.to_bits());
+        let op60 = m.i32(60);
+        let op63 = m.i32(63);
+        let _s1 = m.call(
+            b3,
+            f_sample,
+            vec![op60, h_tex_sel, h_samp_a, f_half, f_half, uf32, uf32, ui32, ui32, ui32, f_one],
+        );
+        let _s2 = m.call(
+            b3,
+            f_grad,
+            vec![
+                op63, h_phi, h_samp_a, f_half, f_half, uf32, uf32, one, zero, ui32, f_tenth, f_tenth, uf32, f_tenth,
+                f_tenth, uf32, f_one,
+            ],
+        );
+        m.terminate(b3, Term::Ret);
+
+        let msl = emit_compute_msl(&m, &MslRootMap { threads: [32, 1, 1], ..Default::default() })
+            .expect("handle select/phi + heap cbuf + sample clamp/grad emits Direct MSL");
+        assert!(msl.contains("min_lod_clamp("), "{msl}");
+        assert!(msl.contains("int2(1, 0)"), "{msl}");
+        assert!(msl.contains("fmax(0.0f,"), "{msl}");
+        assert!(msl.contains("#ifndef MSL_RC_SPEC"), "{msl}");
+
+        let spec = specialize_msl_root_constants(&msl, &[(0, 0x0000_0005), (4, 0x1234_5678)])
+            .expect("specialization succeeds");
+        assert!(spec.contains("#define MSL_RC_SPEC 1"), "{spec}");
+        assert!(spec.contains("case 0u: return 0x00000005u;"), "{spec}");
+        assert!(spec.contains("case 4u: return 0x12345678u;"), "{spec}");
     }
 }
 

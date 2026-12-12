@@ -1741,10 +1741,15 @@ static NTSTATUS submit(void *p)
                 pass.renderTargetHeight = o[49];
                 pass.defaultRasterSampleCount = o[50] ? o[50] : 1;
                 if (o[51] > 1) pass.renderTargetArrayLength = o[51];
-                // Fuse immediately following K_RESOLVE(s) of this pass's MSAA targets
-                // directly into on-chip TBDR tile resolve (avoiding a 4x DRAM re-read
-                // and, when K_RESOLVE_DISCARD_SRC is set, avoiding 4x DRAM writeback).
-                if (o[51] <= 1) {
+                // Opt-in (`MACBOX_METAL_FUSE_RESOLVE=1`): fuse immediately following
+                // K_RESOLVE(s) of this pass's MSAA targets directly into on-chip TBDR
+                // tile resolve (avoiding a 4x DRAM re-read).
+                static int fuse_resolve_cfg = -1;
+                if (fuse_resolve_cfg < 0) {
+                    const char *e = getenv("MACBOX_METAL_FUSE_RESOLVE");
+                    fuse_resolve_cfg = (e && !strcmp(e, "1")) ? 1 : 0;
+                }
+                if (fuse_resolve_cfg && o[51] <= 1) {
                     int has_msaa_att = 0;
                     for (int ci = 0; ci < 8; ci++) {
                         if (o[5 * ci] && ((id<MTLTexture>)OBJ(o[5 * ci])).sampleCount > 1) {

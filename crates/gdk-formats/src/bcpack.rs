@@ -985,10 +985,29 @@ fn references(s: &[u8], paired: bool) -> (usize, usize) {
     (usize::from(ix.wrapping_add(delta)), usize::from(ix))
 }
 
-/// Two 4-bit symbols, the first on the even bits.
+/// Two 4-bit symbols, the first on the even bits (branchless Morton interleave).
+#[inline(always)]
 fn interleave(a: u8, b: u8) -> u8 {
-    let spread = |v: u8| (0..4).fold(0, |acc, k| acc | (v >> k & 1) << (2 * k));
-    spread(a) | spread(b) << 1
+    #[inline(always)]
+    fn spread4(v: u8) -> u8 {
+        let mut x = v & 0x0f;
+        x = (x | (x << 2)) & 0x33;
+        (x | (x << 1)) & 0x55
+    }
+    spread4(a) | (spread4(b) << 1)
+}
+
+/// Two 8-bit symbols, the first on the even bits (branchless Morton interleave).
+#[inline(always)]
+fn interleave8(a: u8, b: u8) -> u16 {
+    #[inline(always)]
+    fn spread8(v: u8) -> u16 {
+        let mut x = u16::from(v);
+        x = (x | (x << 4)) & 0x0f0f;
+        x = (x | (x << 2)) & 0x3333;
+        (x | (x << 1)) & 0x5555
+    }
+    spread8(a) | (spread8(b) << 1)
 }
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
@@ -1007,21 +1026,31 @@ fn zz(v: u8, bits: u32) -> u8 {
     ((v >> 1) ^ if v & 1 != 0 { mask } else { 0 }) & mask
 }
 
-/// Element widths of the plain formats' endpoints and indices.
+/// Precomputed element bitmasks of the plain formats' endpoints and indices.
 struct Widths {
-    ep: [u8; 8],
-    ix: [u8; 32],
+    ep_mask: [u8; 8],
+    ix_mask: [u8; 32],
     paired: bool,
 }
 
 const fn widths(ep: [u8; 8], ix3: usize, ix2: usize, paired: bool) -> Widths {
-    let mut ix = [0; 32];
+    let mut ep_mask = [0u8; 8];
     let mut k = 0;
-    while k < ix3 + ix2 {
-        ix[k] = if k < ix3 { 3 } else { 2 };
+    while k < 8 {
+        ep_mask[k] = ((1u16 << ep[k]) - 1) as u8;
         k += 1;
     }
-    Widths { ep, ix, paired }
+    let mut ix_mask = [0u8; 32];
+    k = 0;
+    while k < ix3 + ix2 {
+        ix_mask[k] = if k < ix3 { 7 } else { 3 };
+        k += 1;
+    }
+    Widths {
+        ep_mask,
+        ix_mask,
+        paired,
+    }
 }
 
 const BC1: Widths = widths([5, 6, 5, 5, 6, 5, 0, 0], 0, 16, false);
@@ -1046,11 +1075,11 @@ fn plain<'a>(
         let ep_ref = &pick(i, ep_ref, history, dictionary, &zero).ep;
         let ix_ref = &pick(i, ix_ref, history, dictionary, &zero).ix;
         let mut v = residual(s);
-        for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
-            *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
+        for ((v, &r), mask) in v.ep.iter_mut().zip(ep_ref).zip(w.ep_mask) {
+            *v = v.wrapping_add(r) & mask;
         }
-        for ((v, r), bits) in v.ix.iter_mut().zip(ix_ref).zip(w.ix) {
-            *v = v.wrapping_add(*r) & ((1u8 << bits) - 1);
+        for ((v, &r), mask) in v.ix.iter_mut().zip(ix_ref).zip(w.ix_mask) {
+            *v = v.wrapping_add(r) & mask;
         }
         history[i % HISTORY] = v;
         pack(&v, block);
@@ -1588,11 +1617,7 @@ fn bc6<'a>(
         },
     );
     let z = |v: u16| (v >> 1) ^ (v & 1).wrapping_neg();
-    let wide = |a: u8, b: u8| {
-        (0..8).fold(0u16, |acc, k| {
-            acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
-        })
-    };
+    let wide = interleave8;
     for (i, (s, block)) in (first..).zip(records.zip(out)) {
         let (ep_ref, ix_ref) = references(s, true);
         let mode = s[30].wrapping_add(1);
@@ -1683,6 +1708,27 @@ mod tests {
     #[test]
     fn the_shipped_tables_parse() {
         assert!(super::Tables::builtin().is_ok());
+    }
+
+    #[test]
+    fn morton_interleave_matches_bit_loops() {
+        for a in 0..16u8 {
+            for b in 0..16u8 {
+                let want = (0..4).fold(0u8, |acc, k| {
+                    acc | ((a >> k) & 1) << (2 * k) | ((b >> k) & 1) << (2 * k + 1)
+                });
+                assert_eq!(super::interleave(a, b), want);
+            }
+        }
+        for a in [0u8, 1, 0x0f, 0x55, 0xaa, 0xf0, 0x7e, 0xff] {
+            for b in [0u8, 1, 0x0f, 0x55, 0xaa, 0xf0, 0x81, 0xff] {
+                let want = (0..8).fold(0u16, |acc, k| {
+                    acc | u16::from((a >> k) & 1) << (2 * k)
+                        | u16::from((b >> k) & 1) << (2 * k + 1)
+                });
+                assert_eq!(super::interleave8(a, b), want);
+            }
+        }
     }
 
     use super::*;

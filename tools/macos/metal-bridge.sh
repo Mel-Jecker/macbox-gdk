@@ -61,6 +61,7 @@ cat <<'OBJC'
 #import <CoreHaptics/CoreHaptics.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <IOKit/IOKitLib.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <math.h>
@@ -294,10 +295,65 @@ static int prebuild_mode(void)
 }
 
 // A save waits for this many new pipelines, or `ARCHIVE_SAVE_DELAY_S` after
-// the first one. Every save is a shard file, so small deltas are batched.
-static const u64 ARCHIVE_SAVE_BATCH = 128;
-static const long long ARCHIVE_SAVE_DELAY_S = 30;
+// the first one. Every save is a shard file, so larger batches keep per-lookup
+// `binaryArchives` arrays compact across large shader caches.
+static const u64 ARCHIVE_SAVE_BATCH = 512;
+static const long long ARCHIVE_SAVE_DELAY_S = 60;
 static const int ARCHIVE_MAX_SHARDS = 999;
+
+// Classifies a filename inside `archive_root` into `(kind, idx)` matching
+// `archive_shard_path`, returning 1 on exact match and 0 otherwise.
+static int parse_archive_shard_name(const char *name, int *out_kind, int *out_idx)
+{
+    if (!name || strncmp(name, "pipelines", 9) != 0) return 0;
+    const char *p = name + 9;
+    if (strcmp(p, ".metallib") == 0) {
+        *out_kind = ARCHIVE_KIND_RENDER;
+        *out_idx = 0;
+        return 1;
+    }
+    if (*p != '-') return 0;
+    p++;
+    int kind = ARCHIVE_KIND_RENDER;
+    int min_idx = 1;
+    if ((p[0] == 'c' || p[0] == 'm' || p[0] == 'g') && p[1] == '-') {
+        kind = (p[0] == 'c') ? ARCHIVE_KIND_COMPUTE
+             : (p[0] == 'm') ? ARCHIVE_KIND_MESH
+                             : ARCHIVE_KIND_GEOM;
+        min_idx = 0;
+        p += 2;
+    }
+    if (*p < '0' || *p > '9') return 0;
+    int idx = 0;
+    while (*p >= '0' && *p <= '9') {
+        idx = idx * 10 + (*p - '0');
+        if (idx > ARCHIVE_MAX_SHARDS) return 0;
+        p++;
+    }
+    if (idx < min_idx || strcmp(p, ".metallib") != 0) return 0;
+    char canonical[48];
+    if (kind == ARCHIVE_KIND_COMPUTE) snprintf(canonical, sizeof(canonical), "pipelines-c-%02d.metallib", idx);
+    else if (kind == ARCHIVE_KIND_MESH) snprintf(canonical, sizeof(canonical), "pipelines-m-%02d.metallib", idx);
+    else if (kind == ARCHIVE_KIND_GEOM) snprintf(canonical, sizeof(canonical), "pipelines-g-%02d.metallib", idx);
+    else snprintf(canonical, sizeof(canonical), "pipelines-%02d.metallib", idx);
+    if (strcmp(name, canonical) != 0) return 0;
+    *out_kind = kind;
+    *out_idx = idx;
+    return 1;
+}
+
+struct archive_shard_ref {
+    int kind;
+    int idx;
+};
+
+static int compare_archive_shard_ref(const void *a, const void *b)
+{
+    const struct archive_shard_ref *sa = (const struct archive_shard_ref *)a;
+    const struct archive_shard_ref *sb = (const struct archive_shard_ref *)b;
+    if (sa->kind != sb->kind) return sa->kind - sb->kind;
+    return sa->idx - sb->idx;
+}
 
 static NSString *archive_shard_path(int kind, int idx)
 {
@@ -390,36 +446,76 @@ static void init_cache(const char *raw, BOOL archive_write)
     dispatch_qos_class_t qos = prebuild_mode() ? QOS_CLASS_USER_INITIATED : QOS_CLASS_BACKGROUND;
     dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, qos, 0);
     if (archive_write) archive_save_queue = dispatch_queue_create("macbox.metal.archive_save", qa);
-    u64 total_loaded = 0;
-    for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
-        NSMutableArray<id<MTLBinaryArchive>> *loaded = [NSMutableArray new];
-        int last_existing = -1;
-        for (int idx = 0; idx <= ARCHIVE_MAX_SHARDS; idx++) {
+    double t0 = CACurrentMediaTime();
+    int last_existing[ARCHIVE_KINDS];
+    for (int kind = 0; kind < ARCHIVE_KINDS; kind++) last_existing[kind] = -1;
+    struct archive_shard_ref *entries = NULL;
+    size_t n_entries = 0, cap_entries = 0;
+    DIR *dir = opendir(root.fileSystemRepresentation);
+    if (dir) {
+        struct dirent *de;
+        while ((de = readdir(dir)) != NULL) {
+            int kind = 0, idx = 0;
+            if (!parse_archive_shard_name(de->d_name, &kind, &idx)) continue;
             NSString *p = archive_shard_path(kind, idx);
             if (!file_size_bytes(p)) continue;
-            last_existing = idx;
-            MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-            bd.url = [NSURL fileURLWithPath:p];
-            err = nil;
-            id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:bd error:&err];
-            if (a) {
-                [loaded addObject:a];
-                atomic_fetch_add(&archive_shards_loaded, 1);
-                total_loaded++;
-            } else {
-                fprintf(stderr, "macbox_metal: binary archive %s reload failed (%s), skipping\n",
-                        p.lastPathComponent.UTF8String ?: "?", err.localizedDescription.UTF8String ?: "?");
+            if (idx > last_existing[kind]) last_existing[kind] = idx;
+            if (n_entries == cap_entries) {
+                size_t ncap = cap_entries ? cap_entries * 2 : 64;
+                struct archive_shard_ref *grown = (struct archive_shard_ref *)realloc(entries, ncap * sizeof(*entries));
+                if (!grown) break;
+                entries = grown;
+                cap_entries = ncap;
             }
+            entries[n_entries++] = (struct archive_shard_ref){ .kind = kind, .idx = idx };
         }
-        read_archives_by_kind[kind] = [loaded copy];
-        atomic_store(&write_shard_idx[kind], last_existing + 1);
+        closedir(dir);
+    }
+    if (n_entries > 1) qsort(entries, n_entries, sizeof(*entries), compare_archive_shard_ref);
+    CFTypeRef *opened = n_entries ? (CFTypeRef *)calloc(n_entries, sizeof(CFTypeRef)) : NULL;
+    if (opened) {
+        id<MTLDevice> dev = device;
+        dispatch_apply(n_entries, DISPATCH_APPLY_AUTO, ^(size_t k) {
+            @autoreleasepool {
+                NSString *p = archive_shard_path(entries[k].kind, entries[k].idx);
+                MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+                bd.url = [NSURL fileURLWithPath:p];
+                NSError *lerr = nil;
+                id<MTLBinaryArchive> a = [dev newBinaryArchiveWithDescriptor:bd error:&lerr];
+                if (a) {
+                    opened[k] = CFBridgingRetain(a);
+                } else {
+                    fprintf(stderr, "macbox_metal: binary archive %s reload failed (%s), skipping\n",
+                            p.lastPathComponent.UTF8String ?: "?", lerr.localizedDescription.UTF8String ?: "?");
+                }
+            }
+        });
+    }
+    NSMutableArray<id<MTLBinaryArchive>> *loaded[ARCHIVE_KINDS];
+    for (int kind = 0; kind < ARCHIVE_KINDS; kind++) loaded[kind] = [NSMutableArray new];
+    u64 total_loaded = 0;
+    if (opened) {
+        for (size_t k = 0; k < n_entries; k++) {
+            if (!opened[k]) continue;
+            id<MTLBinaryArchive> a = CFBridgingRelease(opened[k]);
+            [loaded[entries[k].kind] addObject:a];
+            atomic_fetch_add(&archive_shards_loaded, 1);
+            total_loaded++;
+        }
+        free(opened);
+    }
+    free(entries);
+    for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
+        read_archives_by_kind[kind] = [loaded[kind] copy];
+        atomic_store(&write_shard_idx[kind], last_existing[kind] + 1);
         for (int s = 0; s < PREBUILD_SLOTS; s++) {
             pthread_mutex_init(&prebuild_slots[kind][s].lock, NULL);
         }
     }
     prebuild_slots_inited = 1;
-    fprintf(stderr, "macbox_metal: pipeline archive: %llu shards loaded from %s%s\n",
+    fprintf(stderr, "macbox_metal: pipeline archive: %llu shards loaded from %s in %.1f ms%s\n",
             (unsigned long long)total_loaded, root.UTF8String ?: "?",
+            (CACurrentMediaTime() - t0) * 1000.0,
             archive_write ? "" : " (read only: MACBOX_METAL_ARCHIVE_WRITE=0)");
 }
 

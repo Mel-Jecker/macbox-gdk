@@ -19,16 +19,16 @@
 //! pipelines are refused and counted ([`refused`]).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use gdk_shader::emit::root::{Visibility, with_root_signature};
+use gdk_shader::emit::root::{ParamKind, Visibility, with_root_signature};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::Shader;
 use super::host::{GraphicsState, QUADS, RECTANGLES, host_blend};
 use super::layout::{Layout, layout};
 use crate::metal::format::{self, mtl};
-use crate::metal::stream::GeometrySizes;
+use crate::metal::stream::{ArgFix, GeometrySizes};
 use crate::metal::{DepthArgs, Handle, Program, RenderTargets, VertexInput, blend_word};
 
 /// What a draw sets besides the pipeline: `MTLCullMode`, `MTLWinding`,
@@ -245,6 +245,179 @@ pub(crate) struct MetalPipeline {
     /// that the title draws with `IASetPrimitiveTopology(RECTANGLE_LIST)` (D3D12X).
     rect_gs_src: std::sync::Mutex<Option<Box<RectGsSource>>>,
     rect_gs: std::sync::OnceLock<Option<(Handle, GeometrySizes)>>,
+    /// Async root-constant specializer for hot Direct MSL compute pipelines.
+    rc_spec: Option<Box<RootConstSpec>>,
+}
+
+const MAX_SPEC_DWORDS: usize = 16;
+const MAX_SPEC_VARIANTS: usize = 4;
+const MAX_SPEC_CANDIDATES: usize = 4;
+const MAX_SPEC_QUEUE: usize = 16;
+
+fn msl_spec_threshold() -> u32 {
+    static THRESH: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *THRESH.get_or_init(|| {
+        std::env::var("MACBOX_MSL_SPEC_THRESHOLD")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(64)
+    })
+}
+
+static MSL_SPEC_COMPILED: AtomicU64 = AtomicU64::new(0);
+static MSL_SPEC_HITS: AtomicU64 = AtomicU64::new(0);
+
+struct SpecVariant {
+    vals: [u32; MAX_SPEC_DWORDS],
+    handle: Handle,
+}
+
+struct SpecCandidate {
+    vals: [u32; MAX_SPEC_DWORDS],
+    hits: u32,
+    queued: bool,
+}
+
+struct RootConstSpecState {
+    ready: Vec<SpecVariant>,
+    candidates: Vec<SpecCandidate>,
+    dropped: bool,
+}
+
+struct RootConstSpec {
+    byte_offs: Vec<u32>,
+    max_end: usize,
+    msl_src: String,
+    threads: [u64; 3],
+    ready_count: Arc<AtomicUsize>,
+    state: Arc<std::sync::RwLock<RootConstSpecState>>,
+}
+
+struct SpecJob {
+    state: Arc<std::sync::RwLock<RootConstSpecState>>,
+    ready_count: Arc<AtomicUsize>,
+    msl_src: String,
+    threads: [u64; 3],
+    byte_offs: Vec<u32>,
+    vals: [u32; MAX_SPEC_DWORDS],
+}
+
+fn enqueue_rc_spec_job(job: SpecJob) {
+    use std::collections::VecDeque;
+    use std::sync::{Condvar, Mutex, OnceLock};
+    static QUEUE: OnceLock<Arc<(Mutex<VecDeque<SpecJob>>, Condvar)>> = OnceLock::new();
+    let q = QUEUE.get_or_init(|| {
+        let pair = Arc::new((Mutex::new(VecDeque::<SpecJob>::new()), Condvar::new()));
+        let bg = Arc::clone(&pair);
+        let _ = std::thread::Builder::new()
+            .name("macbox msl spec".into())
+            .spawn(move || {
+                // Pin background specialization compiles to E-cores (`QOS_CLASS_UTILITY`)
+                // so they never contend with P-core game/render/submit threads on M4.
+                crate::metal::bridge::set_current_thread_qos(0x11, false);
+                let (lock, cv) = &*bg;
+                loop {
+                    let job = {
+                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while g.is_empty() {
+                            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                        g.pop_front().unwrap()
+                    };
+                    if job.state.read().unwrap_or_else(|e| e.into_inner()).dropped {
+                        continue;
+                    }
+                    let Some(m) = crate::metal::metal_if_loaded() else { continue };
+                    let pairs: Vec<(u32, u32)> = job
+                        .byte_offs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &off)| (off, job.vals[i]))
+                        .collect();
+                    let Some(spec_msl) = gdk_shader::emit::specialize_msl_root_constants(&job.msl_src, &pairs) else {
+                        continue;
+                    };
+                    let Ok(built) = m.compute_pipeline_msl(&spec_msl, job.threads) else {
+                        continue;
+                    };
+                    let mut st = job.state.write().unwrap_or_else(|e| e.into_inner());
+                    if st.dropped || st.ready.len() >= MAX_SPEC_VARIANTS {
+                        drop(st);
+                        crate::metal::memory::bury(built.handle);
+                        continue;
+                    }
+                    if st.ready.iter().any(|v| v.vals[..job.byte_offs.len()] == job.vals[..job.byte_offs.len()]) {
+                        drop(st);
+                        crate::metal::memory::bury(built.handle);
+                        continue;
+                    }
+                    st.ready.push(SpecVariant { vals: job.vals, handle: built.handle });
+                    job.ready_count.store(st.ready.len(), Ordering::Release);
+                    MSL_SPEC_COMPILED.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        pair
+    });
+    let (lock, cv) = &**q;
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() < MAX_SPEC_QUEUE {
+        g.push_back(job);
+        cv.notify_one();
+    }
+}
+
+fn build_rc_spec(
+    msl: &str,
+    threads: [u64; 3],
+    layout: &Layout,
+    translated: &super::Translated,
+) -> Option<Box<RootConstSpec>> {
+    if msl_spec_threshold() == 0 || !msl.contains("msl_rc_u32(") {
+        return None;
+    }
+    let (ud_param_idx, ud_dwords) = layout.stages.first()?.user_data?;
+    let mut base_off = 0u32;
+    let mut found = false;
+    for (i, param) in layout.root.params.iter().enumerate() {
+        if i as u32 == ud_param_idx {
+            found = matches!(param.kind, ParamKind::Constants { .. });
+            break;
+        }
+        match param.kind {
+            ParamKind::Constants { dwords } => base_off += dwords * 4,
+            ParamKind::Cbv | ParamKind::Srv | ParamKind::Uav => {
+                base_off = base_off.next_multiple_of(8) + 8;
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    let mut byte_offs: Vec<u32> = translated
+        .host
+        .user_data
+        .iter()
+        .filter(|u| u.root == gdk_shader::RootType::Constants && u.index < ud_dwords)
+        .map(|u| base_off + u.index * 4)
+        .collect();
+    byte_offs.sort_unstable();
+    byte_offs.dedup();
+    if byte_offs.is_empty() || byte_offs.len() > MAX_SPEC_DWORDS {
+        return None;
+    }
+    let max_end = (*byte_offs.last().unwrap() as usize) + 4;
+    Some(Box::new(RootConstSpec {
+        byte_offs,
+        max_end,
+        msl_src: msl.to_string(),
+        threads,
+        ready_count: Arc::new(AtomicUsize::new(0)),
+        state: Arc::new(std::sync::RwLock::new(RootConstSpecState {
+            ready: Vec::new(),
+            candidates: Vec::new(),
+            dropped: false,
+        })),
+    }))
 }
 
 struct RectGsSource {
@@ -269,9 +442,111 @@ impl MetalPipeline {
                     m.release(h);
                 }
             }
+            if let Some(spec) = self.rc_spec.take() {
+                let mut st = spec.state.write().unwrap_or_else(|e| e.into_inner());
+                st.dropped = true;
+                for v in st.ready.drain(..) {
+                    m.release(v.handle);
+                }
+            }
         }
         self.handle = 0;
         self.depth = 0;
+    }
+
+    /// Returns a root-constant-specialized Metal compute pipeline handle when
+    /// one is ready for the exact inline `RootType::Constants` dwords in `args`,
+    /// or `self.handle` while asynchronously tracking hot signatures for E-core
+    /// specialization. Never blocks the calling thread.
+    pub(crate) fn resolve_compute_handle(&self, args: &[u8], arg_fixes: &[ArgFix]) -> Handle {
+        let Some(spec) = self.rc_spec.as_deref() else {
+            return self.handle;
+        };
+        if args.len() < spec.max_end {
+            return self.handle;
+        }
+        // Never specialize if any dynamic GPU-address fixup overlaps a constant dword.
+        if !arg_fixes.is_empty() {
+            for fix in arg_fixes {
+                let (fstart, flen) = match *fix {
+                    ArgFix::Gpu { byte, .. } => (byte, 8usize),
+                    ArgFix::PairIndex { byte, .. } | ArgFix::WrapOffset { byte, .. } => (byte, 4usize),
+                };
+                if fstart < spec.max_end {
+                    let fend = fstart + flen;
+                    if spec.byte_offs.iter().any(|&o| {
+                        let os = o as usize;
+                        fstart < os + 4 && os < fend
+                    }) {
+                        return self.handle;
+                    }
+                }
+            }
+        }
+        let n = spec.byte_offs.len();
+        let mut vals = [0u32; MAX_SPEC_DWORDS];
+        for (i, &off) in spec.byte_offs.iter().enumerate() {
+            let o = off as usize;
+            vals[i] = u32::from_le_bytes([args[o], args[o + 1], args[o + 2], args[o + 3]]);
+        }
+        if spec.ready_count.load(Ordering::Acquire) > 0
+            && let Ok(st) = spec.state.read()
+        {
+            for v in &st.ready {
+                if v.vals[..n] == vals[..n] {
+                    MSL_SPEC_HITS.fetch_add(1, Ordering::Relaxed);
+                    return v.handle;
+                }
+            }
+            if st.ready.len() >= MAX_SPEC_VARIANTS {
+                return self.handle;
+            }
+        }
+        let threshold = msl_spec_threshold();
+        if threshold == 0 {
+            return self.handle;
+        }
+        if let Ok(mut st) = spec.state.try_write() {
+            for v in &st.ready {
+                if v.vals[..n] == vals[..n] {
+                    MSL_SPEC_HITS.fetch_add(1, Ordering::Relaxed);
+                    return v.handle;
+                }
+            }
+            if st.ready.len() >= MAX_SPEC_VARIANTS {
+                return self.handle;
+            }
+            let cand_idx = if let Some(pos) = st.candidates.iter().position(|c| c.vals[..n] == vals[..n]) {
+                st.candidates[pos].hits = st.candidates[pos].hits.saturating_add(1);
+                pos
+            } else if st.candidates.len() < MAX_SPEC_CANDIDATES {
+                st.candidates.push(SpecCandidate { vals, hits: 1, queued: false });
+                st.candidates.len() - 1
+            } else if let Some((pos, _)) = st
+                .candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !c.queued)
+                .min_by_key(|(_, c)| c.hits)
+            {
+                st.candidates[pos] = SpecCandidate { vals, hits: 1, queued: false };
+                pos
+            } else {
+                return self.handle;
+            };
+            if st.candidates[cand_idx].hits >= threshold && !st.candidates[cand_idx].queued {
+                st.candidates[cand_idx].queued = true;
+                enqueue_rc_spec_job(SpecJob {
+                    state: Arc::clone(&spec.state),
+                    ready_count: Arc::clone(&spec.ready_count),
+                    msl_src: spec.msl_src.clone(),
+                    threads: spec.threads,
+                    byte_offs: spec.byte_offs.clone(),
+                    vals,
+                });
+            }
+        }
+        self.handle
     }
 
     /// Returns the Metal handle and geometry sizes for drawing this pipeline
@@ -383,6 +658,13 @@ impl Drop for MetalPipeline {
     // Lists recorded or running may still use it (command buffers keep no
     // references): released frames on (`metal::memory::bury`).
     fn drop(&mut self) {
+        if let Some(spec) = self.rc_spec.take() {
+            let mut st = spec.state.write().unwrap_or_else(|e| e.into_inner());
+            st.dropped = true;
+            for v in st.ready.drain(..) {
+                crate::metal::memory::bury(v.handle);
+            }
+        }
         for h in [self.handle, self.depth] {
             if h != 0 {
                 crate::metal::memory::bury(h);
@@ -559,10 +841,12 @@ pub(crate) fn direct_msl_on() -> bool {
 
 pub(crate) fn direct_msl_stats() -> String {
     format!(
-        "pipe_ok={} pipe_err={} pipe_skip={} emit=({})",
+        "pipe_ok={} pipe_err={} pipe_skip={} spec={}/{} emit=({})",
         DIRECT_MSL_OK.load(Ordering::Relaxed),
         DIRECT_MSL_ERR.load(Ordering::Relaxed),
         DIRECT_MSL_SKIP.load(Ordering::Relaxed),
+        MSL_SPEC_COMPILED.load(Ordering::Relaxed),
+        MSL_SPEC_HITS.load(Ordering::Relaxed),
         gdk_shader::emit::direct_msl_stats(),
     )
 }
@@ -817,6 +1101,7 @@ impl MetalPipeline {
             } else {
                 None
             };
+            let used_direct = external.is_none() && direct.is_some();
             let built = match external.or(direct) {
                 Some(p) => Ok(p),
                 None => {
@@ -835,6 +1120,14 @@ impl MetalPipeline {
             let writes_title_memory = compute_access.writes_title_memory;
             return match built {
                 Ok(p) => {
+                    let rc_spec = if used_direct
+                        && let Some((msl, _)) = host[0].0.msl.as_ref()
+                        && let Some(t) = cs.translated()
+                    {
+                        build_rc_spec(msl, p.threads, &layout, &t)
+                    } else {
+                        None
+                    };
                     if let Some(t) = cs.translated() {
                         t.shed_dxil();
                     }
@@ -858,6 +1151,7 @@ impl MetalPipeline {
                     static_samplers: compute_samplers,
                     rect_gs_src: std::sync::Mutex::new(None),
                     rect_gs: std::sync::OnceLock::new(),
+                    rc_spec,
                     }))
                 }
                 Err(e) => {
@@ -981,6 +1275,7 @@ impl MetalPipeline {
             static_samplers,
             rect_gs_src: std::sync::Mutex::new(rect_gs_src),
             rect_gs: std::sync::OnceLock::new(),
+            rc_spec: None,
         }))
     }
 }
@@ -1088,5 +1383,88 @@ mod tests {
         assert_eq!(parse_msl_threads_hint("// threads: 16x4x1\n", [64, 1, 1]), [16, 4, 1]);
         assert_eq!(parse_msl_threads_hint("kernel void main() {}", [64, 1, 1]), [64, 1, 1]);
         assert_eq!(parse_msl_threads_hint("// threads: 0, 8, 1\n", [64, 1, 1]), [64, 1, 1]);
+    }
+
+    #[test]
+    fn async_root_constant_specialization_hot_swaps_exact_matches_only() {
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED async_root_constant_specialization_hot_swaps_exact_matches_only: no Metal bridge");
+            return;
+        };
+        let msl = r#"#include <metal_stdlib>
+using namespace metal;
+struct MslHeapEntry { ulong gpu; ulong metadata; ulong _pad; };
+#ifndef MSL_RC_SPEC
+static inline uint msl_rc_u32(constant uchar *root_args, uint byte_off) { return *reinterpret_cast<constant uint*>(root_args + byte_off); }
+#endif
+kernel void main_cs(
+    const device MslHeapEntry *__restrict view_heap [[buffer(0)]],
+    const device MslHeapEntry *__restrict sampler_heap [[buffer(1)]],
+    constant uchar *__restrict root_args [[buffer(2)]],
+    uint3 _tid [[thread_position_in_grid]]
+) {
+    (void)view_heap; (void)sampler_heap;
+    uint mode = msl_rc_u32(root_args, 0u);
+    if (mode == 0xdeadbeefu && _tid.x == 999999u) { return; }
+}
+"#;
+        let generic = m.compute_pipeline_msl(msl, [32, 1, 1]).expect("generic PSO");
+        let spec = Box::new(RootConstSpec {
+            byte_offs: vec![0],
+            max_end: 4,
+            msl_src: msl.to_string(),
+            threads: [32, 1, 1],
+            ready_count: Arc::new(AtomicUsize::new(0)),
+            state: Arc::new(std::sync::RwLock::new(RootConstSpecState {
+                ready: Vec::new(),
+                candidates: Vec::new(),
+                dropped: false,
+            })),
+        });
+        let pipe = MetalPipeline {
+            compute: true,
+            mesh: false,
+            writes_tex_uavs: false,
+            compute_access: ComputeAccess::CONSERVATIVE,
+            reads_typed_buffer: false,
+            writes_buf_uavs: false,
+            writes_title_memory: false,
+            handle: generic.handle,
+            threads: [32, 1, 1],
+            depth: 0,
+            raster: Raster::default(),
+            layout: layout(&[], false, true),
+            stages: Vec::new(),
+            geometry: None,
+            vertex_slots: 0,
+            rect_inputs: Vec::new(),
+            static_samplers: Vec::new(),
+            rect_gs_src: std::sync::Mutex::new(None),
+            rect_gs: std::sync::OnceLock::new(),
+            rc_spec: Some(spec),
+        };
+        let hot_args = 0x1234_5678u32.to_le_bytes();
+        let other_args = 0x8765_4321u32.to_le_bytes();
+        // Drive hits to threshold to enqueue background E-core compile.
+        for _ in 0..msl_spec_threshold().max(1) {
+            let _ = pipe.resolve_compute_handle(&hot_args, &[]);
+        }
+        // Wait briefly for the E-core worker to finish compiling the specialized PSO.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut specialized = pipe.handle;
+        while std::time::Instant::now() < deadline {
+            specialized = pipe.resolve_compute_handle(&hot_args, &[]);
+            if specialized != pipe.handle {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_ne!(specialized, pipe.handle, "hot root-constant signature must swap to specialized handle");
+        // Mismatching root constants must fall back to the generic handle immediately.
+        assert_eq!(pipe.resolve_compute_handle(&other_args, &[]), pipe.handle);
+        // Overlapping dynamic ArgFix must refuse specialization and return generic handle.
+        let overlap_fix = [ArgFix::WrapOffset { byte: 0, va: 0x1000 }];
+        assert_eq!(pipe.resolve_compute_handle(&hot_args, &overlap_fix), pipe.handle);
+        pipe.release_now();
     }
 }

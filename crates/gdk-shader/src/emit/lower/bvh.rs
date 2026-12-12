@@ -559,36 +559,42 @@ impl Lower<'_> {
     fn bvh_triangle(&mut self, w: &[V], ty: V, ray: &Ray) -> [V; 4] {
         let c = self.cur;
         let zero = self.s.m.f32(0);
-        // The vertices type 0, 1, 2 or 3 tests.
+        // The vertices type 0, 1, 2 or 3 tests:
+        // (V0, V1, V2), (V1, V3, V2), (V2, V3, V4), (V2, V4, V0).
+        // Each slot shares one vertex across two types, saving 9 selects per test.
         let is = |l: &mut Self, t: u32| {
             let k = l.s.m.i32(t);
             l.s.m.cmp(c, pred::EQ, ty, k)
         };
-        let (t1, t2, t3) = (is(self, 1), is(self, 2), is(self, 3));
-        let vertex = |l: &mut Self, v: usize| -> [V; 3] {
-            std::array::from_fn(|k| l.as_float(w[3 * v + k]))
-        };
-        let pick = |l: &mut Self, of: [usize; 4]| -> [V; 3] {
-            let vs = of.map(|v| vertex(l, v));
+        let (t0, t1, t2, t3) = (is(self, 0), is(self, 1), is(self, 2), is(self, 3));
+        let v: [[V; 3]; 5] =
+            std::array::from_fn(|vi| std::array::from_fn(|k| self.as_float(w[3 * vi + k])));
+        let pick3 = |l: &mut Self, c0: V, a: [V; 3], c1: V, b: [V; 3], def: [V; 3]| -> [V; 3] {
             std::array::from_fn(|k| {
-                let x = l.s.m.select(c, t1, vs[1][k], vs[0][k]);
-                let x = l.s.m.select(c, t2, vs[2][k], x);
-                l.s.m.select(c, t3, vs[3][k], x)
+                let x = l.s.m.select(c, c1, b[k], def[k]);
+                l.s.m.select(c, c0, a[k], x)
             })
         };
         let p = [
-            pick(self, [0, 1, 2, 2]),
-            pick(self, [1, 3, 3, 4]),
-            pick(self, [2, 2, 4, 0]),
+            pick3(self, t0, v[0], t1, v[1], v[2]),
+            pick3(self, t0, v[1], t3, v[4], v[3]),
+            pick3(self, t2, v[4], t3, v[0], v[2]),
         ];
         // kz: the axis of the largest |direction| (ties to the lower axis),
         // kx and ky the next ones, swapped where the direction along kz is
         // negative (which keeps the winding).
+        let fast_abs = self.x.mac.fast_math || self.x.mac.fast_fp;
         let abs = |l: &mut Self, x: V| {
-            let i = l.as_int(x);
-            let m = l.s.m.i32(0x7FFF_FFFF);
-            let i = l.s.m.bin(c, Bin::And, i, m);
-            l.as_float(i)
+            if fast_abs {
+                // `dx.op.unary.f32(FAbs)` folds directly into AGX's `.abs`
+                // source modifier on the following `fcmp` instructions.
+                l.unary(6, x)
+            } else {
+                let i = l.as_int(x);
+                let m = l.s.m.i32(0x7FFF_FFFF);
+                let i = l.s.m.bin(c, Bin::And, i, m);
+                l.as_float(i)
+            }
         };
         let ad = ray.dir.map(|d| abs(self, d));
         let x_ge_y = self.s.m.cmp(c, pred::OGE, ad[0], ad[1]);
@@ -695,10 +701,10 @@ impl Lower<'_> {
         );
         let ahead = self.s.m.bin(c, Bin::Or, front, back);
         let hit = self.s.m.bin(c, Bin::And, inside, ahead);
-        // Barycentrics as the triangle id's bits for this type pick them.
+        // Barycentrics as the triangle id's bits for this type pick them
+        // (`ty < 4` is already established by the `is_box` branch).
         let three = self.s.m.i32(3);
-        let t3b = self.s.m.bin(c, Bin::And, ty, three);
-        let sh = self.s.m.bin(c, Bin::Shl, t3b, three);
+        let sh = self.s.m.bin(c, Bin::Shl, ty, three);
         let id = self.s.m.bin(c, Bin::LShr, w[15], sh);
         let bary = [u, v, ww].map(|x| self.as_int(x));
         let nil = self.s.m.i32(0);
