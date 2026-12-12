@@ -5605,3 +5605,32 @@ fn bridge_host_memory_returns_macos_counts() {
     assert!(compressor.is_some(), "expected vm.compressor_bytes_used");
     assert!(swap.is_some(), "expected vm.swapusage");
 }
+
+#[test]
+fn apple_m4_detection_separates_m4_from_m3_within_apple9() {
+    assert!(!super::is_m4_or_newer_for(1007, Some("Apple M1 Max")));
+    assert!(!super::is_m4_or_newer_for(1008, Some("Apple M2 Pro")));
+    assert!(!super::is_m4_or_newer_for(1009, Some("Apple M3 Max")));
+    assert!(!super::is_m4_or_newer_for(1009, None));
+    assert!(super::is_m4_or_newer_for(1009, Some("Apple M4")));
+    assert!(super::is_m4_or_newer_for(1009, Some("Apple M4 Pro")));
+    assert!(super::is_m4_or_newer_for(1009, Some("Apple M4 Max")));
+    assert!(super::is_m4_or_newer_for(1010, Some("Apple M5 Pro")));
+}
+
+#[test]
+fn bridge_thread_qos_promote_and_demote_succeed() {
+    let Some(_m) = bridge("bridge_thread_qos_promote_and_demote_succeed") else { return };
+    // Run on a throwaway thread so we do not alter the test runner thread's QoS.
+    let (promo_ok, demo_ok) = std::thread::spawn(|| {
+        let (p_ok, p_st, _, _) = super::bridge::promote_current_thread_qos(false);
+        let (d_ok, d_st, _, _) = super::bridge::set_current_thread_qos(0x11, false);
+        assert_eq!(p_st, 0, "promote ThreadQos bridge status failed");
+        assert_eq!(d_st, 0, "demote ThreadQos bridge status failed");
+        (p_ok, d_ok)
+    })
+    .join()
+    .expect("qos thread panicked");
+    assert!(promo_ok, "expected P-core QoS promotion to succeed");
+    assert!(demo_ok, "expected E-core Utility QoS demotion to succeed");
+}

@@ -561,6 +561,9 @@ fn work(kind: usize) {
             use windows::Win32::System::Threading::*;
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
+        if kind == 0 && crate::metal::on() {
+            let _ = crate::metal::bridge::demote_current_thread_qos();
+        }
     }
     let (lock, work) = &QUEUES[kind];
     loop {

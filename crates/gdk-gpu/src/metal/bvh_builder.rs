@@ -75,31 +75,49 @@ const SENTINEL_COORD_LIMIT: f32 = 100_000.0;
 
 #[inline]
 fn is_invalid_vertex(v: [f32; 3]) -> bool {
-    !v[0].is_finite()
-        || !v[1].is_finite()
-        || !v[2].is_finite()
-        || v[0].abs() >= SENTINEL_COORD_LIMIT
-        || v[1].abs() >= SENTINEL_COORD_LIMIT
-        || v[2].abs() >= SENTINEL_COORD_LIMIT
+    // IEEE-754: `!(x.abs() < LIMIT)` is simultaneously true for NaN, ±Inf,
+    // and `|x| >= LIMIT`, halving per-vertex float checks and aiding SIMD.
+    !(v[0].abs() < SENTINEL_COORD_LIMIT
+        && v[1].abs() < SENTINEL_COORD_LIMIT
+        && v[2].abs() < SENTINEL_COORD_LIMIT)
+}
+
+#[inline]
+fn read_float3_le(chunk: &[u8]) -> [f32; 3] {
+    [
+        f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+        f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+        f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+    ]
 }
 
 /// Scans `count` `Float3`/`Float4` vertices spaced `stride` bytes apart.
 /// Returns `0` when all vertices are valid, `count` when every vertex is an
 /// uninitialized/sentinel coordinate, or the count of bad vertices otherwise.
 fn count_invalid_float3_vertices(src: &[u8], count: usize, stride: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    if stride >= 12
+        && let Some(full_len) = stride.checked_mul(count)
+        && src.len() >= full_len
+    {
+        return src[..full_len]
+            .chunks_exact(stride)
+            .filter(|chunk| is_invalid_vertex(read_float3_le(chunk)))
+            .count();
+    }
     let mut bad = 0usize;
     for k in 0..count {
-        let off = k * stride;
+        let Some(off) = k.checked_mul(stride) else {
+            bad += 1;
+            continue;
+        };
         let Some(chunk) = src.get(off..off + 12) else {
             bad += 1;
             continue;
         };
-        let v = [
-            f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
-            f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
-            f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
-        ];
-        if is_invalid_vertex(v) {
+        if is_invalid_vertex(read_float3_le(chunk)) {
             bad += 1;
         }
     }
@@ -110,17 +128,30 @@ fn count_invalid_float3_vertices(src: &[u8], count: usize, stride: usize) -> usi
 /// sentinel vertices with `[f32::NAN; 3]` so Metal's BVH builder ignores those
 /// triangles cleanly.
 fn sanitize_float3_vertices_into(src: &[u8], count: usize, stride: usize, out: &mut [[f32; 3]]) {
-    for (k, dst) in out.iter_mut().take(count).enumerate() {
-        let off = k * stride;
+    let n = count.min(out.len());
+    if n == 0 {
+        return;
+    }
+    if stride >= 12
+        && let Some(full_len) = stride.checked_mul(n)
+        && src.len() >= full_len
+    {
+        for (chunk, dst) in src[..full_len].chunks_exact(stride).zip(&mut out[..n]) {
+            let v = read_float3_le(chunk);
+            *dst = if is_invalid_vertex(v) { [f32::NAN; 3] } else { v };
+        }
+        return;
+    }
+    for (k, dst) in out[..n].iter_mut().enumerate() {
+        let Some(off) = k.checked_mul(stride) else {
+            *dst = [f32::NAN; 3];
+            continue;
+        };
         let Some(chunk) = src.get(off..off + 12) else {
             *dst = [f32::NAN; 3];
             continue;
         };
-        let v = [
-            f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
-            f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
-            f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
-        ];
+        let v = read_float3_le(chunk);
         *dst = if is_invalid_vertex(v) { [f32::NAN; 3] } else { v };
     }
 }
@@ -2056,5 +2087,24 @@ mod tests {
         assert_eq!(out[0], [1.0, 2.0, 3.0]);
         assert!(out[1].iter().all(|v| v.is_nan()));
         assert!(out[2].iter().all(|v| v.is_nan()));
+
+        // Stride-16 fast path with NaN, -Inf, negative sentinel, and boundary valid value.
+        let verts16: [[f32; 4]; 4] = [
+            [99_999.5, -99_999.5, 0.0, 1.0],
+            [f32::NAN, 0.0, 0.0, 1.0],
+            [0.0, f32::NEG_INFINITY, 0.0, 1.0],
+            [0.0, 0.0, -SENTINEL_COORD_LIMIT, 1.0],
+        ];
+        // SAFETY: `verts16` is plain `f32` POD bytes valid for `size_of_val`.
+        let raw16 = unsafe {
+            std::slice::from_raw_parts(verts16.as_ptr().cast::<u8>(), std::mem::size_of_val(&verts16))
+        };
+        assert_eq!(count_invalid_float3_vertices(raw16, 4, 16), 3);
+        let mut out16 = [[0.0f32; 3]; 4];
+        sanitize_float3_vertices_into(raw16, 4, 16, &mut out16);
+        assert_eq!(out16[0], [99_999.5, -99_999.5, 0.0]);
+        assert!(out16[1].iter().all(|v| v.is_nan()));
+        assert!(out16[2].iter().all(|v| v.is_nan()));
+        assert!(out16[3].iter().all(|v| v.is_nan()));
     }
 }

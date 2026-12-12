@@ -730,7 +730,10 @@ impl MetalPipeline {
         // Mesh outputs over Metal's 32 KiB: translated again together with
         // the pixel shader, as the D3D12 path does.
         if let Some(ms) = mesh.filter(|_| super::link_mesh_outputs())
-            && let Some(bytes) = gdk_shader::emit::mesh_outputs(&ms.translated()?.host.dxil)
+            && let Some(bytes) = ms
+                .translated()?
+                .dxil_bytes()
+                .and_then(|b| gdk_shader::emit::mesh_outputs(&b))
                 .map(|o| o.bytes().max(o.metal_bytes()))
             && bytes > super::link_mesh_over()
             && let Some((ms, ps)) = super::translate_linked(ms, find("pixel").map(Arc::as_ref))
@@ -738,9 +741,13 @@ impl MetalPipeline {
             stages = vec![(ms, Visibility::Mesh)];
             stages.extend(ps.map(|ps| (ps, Visibility::Pixel)));
         }
+        let dxils: Vec<Arc<[u8]>> = stages
+            .iter()
+            .map(|(s, _)| s.translated()?.dxil_bytes())
+            .collect::<Option<_>>()?;
         if mesh.is_some()
             && super::refuse_over_limit_mesh()
-            && let Some(o) = gdk_shader::emit::mesh_outputs(&stages[0].0.translated()?.host.dxil)
+            && let Some(o) = gdk_shader::emit::mesh_outputs(&dxils[0])
             && o.metal_bytes() > gdk_shader::emit::METAL_MESH_OUTPUT_BYTES
         {
             tracing::warn!(
@@ -758,11 +765,11 @@ impl MetalPipeline {
             let s = layout.root.for_stage(v).samplers;
             if s.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&s).unwrap_or(0) }
         };
-        let container = |shader: &gdk_shader::emit::HostShader, v: Visibility| {
-            with_root_signature(&shader.dxil, &layout.root.for_stage(v).serialize())
+        let container = |dxil: &[u8], v: Visibility| {
+            with_root_signature(dxil, &layout.root.for_stage(v).serialize())
         };
         if let Some(cs) = compute {
-            let c = match container(host[0].0, Visibility::All) {
+            let c = match container(&dxils[0], Visibility::All) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: a translated container would not take its root signature");
@@ -827,7 +834,11 @@ impl MetalPipeline {
             let writes_buf_uavs = (compute_access.uav_write_mask & 1) != 0;
             let writes_title_memory = compute_access.writes_title_memory;
             return match built {
-                Ok(p) => Some(count_made(0, MetalPipeline {
+                Ok(p) => {
+                    if let Some(t) = cs.translated() {
+                        t.shed_dxil();
+                    }
+                    Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
                     writes_tex_uavs: (compute_access.uav_write_mask & 2) != 0,
@@ -847,7 +858,8 @@ impl MetalPipeline {
                     static_samplers: compute_samplers,
                     rect_gs_src: std::sync::Mutex::new(None),
                     rect_gs: std::sync::OnceLock::new(),
-                })),
+                    }))
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
                     refuse(2, "compute pipeline", shaders)
@@ -870,10 +882,10 @@ impl MetalPipeline {
             if stages[0].1 != Visibility::Vertex {
                 return refuse(1, "a rectangle list without a vertex shader", shaders);
             }
-            if host.get(1).is_some_and(|(ps, _)| gdk_shader::emit::needs_vertex_deltas(&ps.dxil)) {
+            if dxils.get(1).is_some_and(|ps| gdk_shader::emit::needs_vertex_deltas(ps)) {
                 return refuse(1, "non-provoking vertex values in a rectangle list", shaders);
             }
-            match gdk_shader::emit::rectangle_gs(&host[0].0.dxil) {
+            match gdk_shader::emit::rectangle_gs(&dxils[0]) {
                 Ok(gs) => Some(gs),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: no rectangle geometry shader");
@@ -887,7 +899,11 @@ impl MetalPipeline {
             Ok(t) => t,
             Err(why) => return refuse(2, why, shaders),
         };
-        let containers: Option<Vec<Vec<u8>>> = host.iter().map(|&(s, v)| container(s, v).ok()).collect();
+        let containers: Option<Vec<Vec<u8>>> = dxils
+            .iter()
+            .zip(&host)
+            .map(|(dxil, &(_, v))| container(dxil, v).ok())
+            .collect();
         let Some(containers) = containers else {
             return refuse(2, "container", shaders);
         };
@@ -908,10 +924,10 @@ impl MetalPipeline {
         let rect_gs_src = if !is_mesh
             && inputs.is_empty()
             && geometry.is_none()
-            && !host.get(1).is_some_and(|(ps, _)| gdk_shader::emit::needs_vertex_deltas(&ps.dxil))
+            && !dxils.get(1).is_some_and(|ps| gdk_shader::emit::needs_vertex_deltas(ps))
         {
             Some(Box::new(RectGsSource {
-                vs_dxil: host[0].0.dxil.clone(),
+                vs_dxil: dxils[0].to_vec(),
                 vs_container: containers[0].clone(),
                 ps_container: containers.get(1).cloned(),
                 targets,
@@ -938,6 +954,11 @@ impl MetalPipeline {
                 reads_typed_buffer = true;
                 writes_buf_uavs = true;
                 writes_title_memory = true;
+            }
+        }
+        for (s, _) in &stages {
+            if let Some(t) = s.translated() {
+                t.shed_dxil();
             }
         }
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {

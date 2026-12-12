@@ -470,11 +470,16 @@ impl Stream {
         }
     }
 
-    /// Resource-scoped memory barrier for 1..=8 concrete Metal resource handles
-    /// (`memoryBarrierWithResources:count:`). Falls back to [`Self::barrier_scoped`]
-    /// if `handles` is empty or exceeds 8 resources.
+    /// Maximum concrete Metal resource handles encoded in one resource-scoped
+    /// `K_BARRIER` packet (`memoryBarrierWithResources:count:`).
+    pub(crate) const MAX_BARRIER_RESOURCES: usize = 32;
+
+    /// Resource-scoped memory barrier for 1..=[`Self::MAX_BARRIER_RESOURCES`]
+    /// concrete Metal resource handles (`memoryBarrierWithResources:count:`).
+    /// Falls back to [`Self::barrier_scoped`] if `handles` is empty or exceeds
+    /// [`Self::MAX_BARRIER_RESOURCES`].
     pub(crate) fn barrier_resources(&mut self, flags: u64, handles: &[Handle]) {
-        if handles.is_empty() || handles.len() > 8 {
+        if handles.is_empty() || handles.len() > Self::MAX_BARRIER_RESOURCES {
             self.barrier_scoped(flags);
             return;
         }
@@ -1328,5 +1333,20 @@ mod tests {
             })
             .expect("moved handle should re-resolve");
         assert_eq!(words, vec![Kind::Barrier as u64 | (3u64 << 16) | Stream::BARRIER_SCOPE_BUF_ONLY_BIT, 999, 202]);
+
+        // Up to MAX_BARRIER_RESOURCES (32) handles stay resource-scoped;
+        // overflow falls back to a 1-word scope barrier.
+        let mut s2 = Stream::default();
+        let handles16: Vec<Handle> = (1..=16).collect();
+        s2.barrier_resources(Stream::BARRIER_SCOPE_BUF_ONLY_BIT, &handles16);
+        assert_eq!(s2.words().len(), 17);
+        assert_eq!(
+            s2.words()[0],
+            Kind::Barrier as u64 | (17u64 << 16) | Stream::BARRIER_SCOPE_BUF_ONLY_BIT
+        );
+        let mut s3 = Stream::default();
+        let handles33: Vec<Handle> = (1..=33).collect();
+        s3.barrier_resources(Stream::BARRIER_SCOPE_BUF_ONLY_BIT, &handles33);
+        assert_eq!(s3.words(), &[Stream::BARRIER_WORD | Stream::BARRIER_SCOPE_BUF_ONLY_BIT]);
     }
 }

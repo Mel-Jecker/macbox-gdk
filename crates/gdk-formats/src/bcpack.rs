@@ -111,15 +111,16 @@ pub struct Tables {
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
 }
 
-/// One model for [`Quick::step`]: the bucket starts to count a slot's
-/// bucket with, and per bucket everything its decode needs, padded to 16 so
-/// a count indexes it without a bounds check.
+/// One model for [`Quick::step`]: the bucket starts (with a `u32::MAX`
+/// sentinel at index 8), compact 16-byte bucket parameters (9 entries), and a
+/// 256-slot window index table. Packing all 128 models into ~56 KiB keeps them
+/// hot in Apple Silicon L1D cache.
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 struct Row {
-    /// Starts of buckets 1-8 (65536 past the model's last).
-    starts: [u32; 8],
-    buckets: [Bucket; 16],
+    /// Starts of buckets 1-8 (65536 past the model's last), plus a sentinel.
+    starts: [u32; BUCKETS],
+    buckets: [Bucket; BUCKETS],
     /// The bucket of the first slot of each 256-slot window.
     window: [u8; 256],
 }
@@ -127,8 +128,8 @@ struct Row {
 impl Default for Row {
     fn default() -> Row {
         Row {
-            starts: [0; 8],
-            buckets: [Bucket::default(); 16],
+            starts: [u32::MAX; BUCKETS],
+            buckets: [Bucket::default(); BUCKETS],
             window: [0; 256],
         }
     }
@@ -139,12 +140,14 @@ impl Default for Row {
 struct Bucket {
     /// ceil(2^32 / freq).
     recip: u64,
-    start: u32,
-    freq: u32,
+    start: u16,
+    freq: u16,
+    /// `freq - zero`, precomputed for the state update multiply.
+    f_adj: u16,
     /// Its first symbol.
-    first: u32,
+    first: u8,
     /// 1 for bucket 0, whose symbol owns one slot less (slot 0 is unused).
-    zero: u32,
+    zero: u8,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -210,15 +213,18 @@ impl Tables {
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
             }
             let row = &mut rows[m];
-            row.starts.copy_from_slice(&start[m][1..BUCKETS]);
+            row.starts[..BUCKETS - 1].copy_from_slice(&start[m][1..BUCKETS]);
+            row.starts[BUCKETS - 1] = u32::MAX;
             row.window = bucket[m];
             for b in 0..used {
+                let zero = u8::from(b == 0);
                 row.buckets[b] = Bucket {
                     recip: recip[m][b],
-                    start: start[m][b],
-                    freq: freq[m][b],
-                    first: (1u32 << b) >> 1,
-                    zero: u32::from(b == 0),
+                    start: start[m][b] as u16,
+                    freq: freq[m][b] as u16,
+                    f_adj: (freq[m][b] - u32::from(zero)) as u16,
+                    first: ((1u32 << b) >> 1) as u8,
+                    zero,
                 };
             }
         }
@@ -812,23 +818,23 @@ impl Quick {
 fn decode_symbol(t: &Tables, model: u32, x: u32) -> (u32, u32) {
     let row = &t.rows[model as usize & (MODELS - 1)];
     let slot = x & 0xffff;
-    // The bucket: the window table gives the bucket of the slot's 256-slot
-    // window; buckets that start later in the window are stepped over.
-    let mut b = u32::from(row.window[(slot >> 8) as usize]);
-    while b < 8 && row.starts[b as usize & 7] <= slot {
+    // The window table gives the bucket of the slot's 256-slot window;
+    // `row.starts[BUCKETS - 1] == u32::MAX` acts as a sentinel so the loop
+    // needs no separate upper-bound check.
+    let mut b = usize::from(row.window[(slot >> 8) as usize]);
+    while b < BUCKETS - 1 && row.starts[b] <= slot {
         b += 1;
     }
-    let k = &row.buckets[b as usize & 15];
+    let k = &row.buckets[b];
     // Bucket 0 (symbol 0) is the reciprocal's case too: its offset is below
     // its frequency, so the quotient is 0; it owns one slot less.
-    let offset = slot.wrapping_sub(k.start);
+    let offset = slot.wrapping_sub(u32::from(k.start));
     let q = ((u64::from(offset) * k.recip) >> 32) as u32;
-    let f = k.freq.wrapping_sub(k.zero);
     let rem = offset
-        .wrapping_sub(q.wrapping_mul(k.freq))
-        .wrapping_sub(k.zero);
-    let sym = k.first.wrapping_add(q) & 0xff;
-    (sym, (x >> 16).wrapping_mul(f).wrapping_add(rem))
+        .wrapping_sub(q.wrapping_mul(u32::from(k.freq)))
+        .wrapping_sub(u32::from(k.zero));
+    let sym = u32::from(k.first).wrapping_add(q) & 0xff;
+    (sym, (x >> 16).wrapping_mul(u32::from(k.f_adj)).wrapping_add(rem))
 }
 
 /// [`lanes`] over the bytes of `src`, `chunk` blocks at a time: each time
@@ -896,27 +902,48 @@ fn fast_lanes<const N: usize, const PER: usize>(
         stalled = waiting;
         // The first 8 asking lanes that are not waiting take a byte each; a
         // lane that asks after the 8th has to wait a round.
-        let (mut asking, mut taken) = (need & !waiting, 0);
-        while asking != 0 {
-            let j = asking.trailing_zeros();
-            asking &= asking - 1;
-            let Some(&b) = src.get(next) else { break };
-            next += 1;
-            lanes[j as usize].latch = u32::from(b) | HELD;
-            taken += 1;
-            if taken == ROUND_BYTES {
-                stalled |= need & !((2u32 << j) - 1);
-                break;
+        let mut asking = need & !waiting;
+        let mut taken = 0usize;
+        if asking != 0 {
+            if next + ROUND_BYTES <= src.len() {
+                let win = &src[next..next + ROUND_BYTES];
+                while asking != 0 {
+                    let j = asking.trailing_zeros();
+                    asking &= asking - 1;
+                    lanes[j as usize].latch = u32::from(win[taken]) | HELD;
+                    taken += 1;
+                    if taken == ROUND_BYTES {
+                        stalled |= need & !((2u32 << j) - 1);
+                        break;
+                    }
+                }
+                next += taken;
+            } else {
+                while asking != 0 {
+                    let j = asking.trailing_zeros();
+                    asking &= asking - 1;
+                    let Some(&b) = src.get(next) else { break };
+                    next += 1;
+                    lanes[j as usize].latch = u32::from(b) | HELD;
+                    taken += 1;
+                    if taken == ROUND_BYTES {
+                        stalled |= need & !((2u32 << j) - 1);
+                        break;
+                    }
+                }
             }
         }
         let mut deliver = out & !stalled;
         let moved = deliver != 0;
         done |= deliver;
-        while deliver != 0 {
-            let j = deliver.trailing_zeros() as usize;
-            deliver &= deliver - 1;
-            records[at + j * PER] = lanes[j].out as u8;
-            lanes[j].out = 0;
+        if deliver != 0 {
+            let rec = &mut records[at..at + (N - 1) * PER + 1];
+            while deliver != 0 {
+                let j = deliver.trailing_zeros() as usize;
+                deliver &= deliver - 1;
+                rec[j * PER] = lanes[j].out as u8;
+                lanes[j].out = 0;
+            }
         }
         if done == full {
             pos += 1;

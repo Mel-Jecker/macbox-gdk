@@ -40,6 +40,8 @@ struct Owed {
     /// Shadowed typed-buffer SRVs refreshed by submission-order preludes, kept
     /// alive until the GPU finishes running this batch.
     shadows: Vec<Arc<crate::descriptor::metal::TypedView>>,
+    /// Textures retained until the GPU finishes a copy/blit (e.g. lazy RT->UAV promotion).
+    textures: Vec<Arc<super::texture::MetalTexture>>,
 }
 
 /// Bottom-of-pipe writes and fence signals already submitted to Metal's single
@@ -115,6 +117,7 @@ enum SubmitJob {
         seq: u64,
         stream: super::Stream,
         staging: Vec<super::texture::Staging>,
+        textures: Vec<Arc<super::texture::MetalTexture>>,
     },
     Signal {
         fence: usize,
@@ -276,7 +279,7 @@ pub(crate) fn present(
             }
         }
         if !uploads.is_empty() {
-            enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+            enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging, textures: Vec::new() });
         }
     }
     let needs_refit = !m.has_layer() || (frame.is_multiple_of(super::REFIT) && m.window_changed());
@@ -334,6 +337,17 @@ fn enqueue_submit(mut job: SubmitJob) {
     }
     q.push_back(job);
     SUBMIT_CV.notify_one();
+}
+
+/// Enqueues a GPU texture-to-texture blit in strict FIFO order ahead of later
+/// batches, retaining `textures` until the GPU completes the copy.
+pub(crate) fn enqueue_texture_copy(
+    stream: super::Stream,
+    textures: Vec<Arc<super::texture::MetalTexture>>,
+) {
+    if !stream.is_empty() {
+        enqueue_submit(SubmitJob::Uploads { seq: 0, stream, staging: Vec::new(), textures });
+    }
 }
 
 /// Waits until all queued submissions have been committed to the Metal command queue.
@@ -768,7 +782,7 @@ fn upload_viewed() {
     if uploads.is_empty() {
         return;
     }
-    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging, textures: Vec::new() });
 }
 
 /// The drain's uploads and late descriptor entries for frame `frame` (`full`:
@@ -973,6 +987,8 @@ fn workers() {
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("macbox metal submit".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
+            // Keep Metal command encoding/submission on Apple Silicon P-cores.
+            let _ = super::bridge::promote_current_thread_qos(false);
             let mut last_submitted = 0;
             loop {
                 let job = {
@@ -997,7 +1013,7 @@ fn workers() {
                         q = SUBMIT_CV.wait_timeout(q, wait).unwrap_or_else(|e| e.into_inner()).0;
                     }
                     let mut job = match first {
-                        SubmitJob::Uploads { seq: up_seq, mut stream, staging }
+                        SubmitJob::Uploads { seq: up_seq, mut stream, staging, textures }
                             if matches!(q.front(), Some(SubmitJob::Batch { words, is_compute: false, .. })
                                 if !words.is_empty() && stream.words().len().saturating_add(words.len()) <= MAX_MERGED_WORDS) =>
                         {
@@ -1011,6 +1027,7 @@ fn workers() {
                             combined.extend_from_slice(up);
                             combined.extend_from_slice(&words);
                             owed.staging.extend(staging);
+                            owed.textures.extend(textures);
                             SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed, is_compute: false }
                         }
                         other => other,
@@ -1046,18 +1063,20 @@ fn workers() {
                                     owed.segments.extend(next_owed.segments);
                                     owed.pins.extend_from(next_owed.pins);
                                     owed.staging.extend(next_owed.staging);
+                                    owed.textures.extend(next_owed.textures);
                                 }
                                 // Uploads run on the graphics queue, not an independent
                                 // compute queue. Appending a blit keeps its ordering fence.
                                 Some(SubmitJob::Uploads { stream, .. })
                                     if !is_compute && words.len().saturating_add(stream.words().len()) <= MAX_MERGED_WORDS =>
                                 {
-                                    let Some(SubmitJob::Uploads { seq: up_seq, mut stream, staging }) = q.pop_front() else {
+                                    let Some(SubmitJob::Uploads { seq: up_seq, mut stream, staging, textures }) = q.pop_front() else {
                                         unreachable!()
                                     };
                                     *seq = (*seq).max(up_seq);
                                     words.extend_from_slice(stream.sealed());
                                     owed.staging.extend(staging);
+                                    owed.textures.extend(textures);
                                 }
                                 _ => break,
                             }
@@ -1124,7 +1143,7 @@ fn workers() {
                         };
                         record_committed_token(seq, s);
                     }
-                    SubmitJob::Uploads { seq, mut stream, staging } => {
+                    SubmitJob::Uploads { seq, mut stream, staging, textures } => {
                         let res = m.submit_opts_detailed(&mut stream, 2);
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
@@ -1132,7 +1151,7 @@ fn workers() {
                                 Ok(serial) => {
                                     last_submitted = last_submitted.max(serial);
                                     c.last = c.last.max(serial);
-                                    owe(&mut c.owed, serial, Owed { staging, ..Default::default() });
+                                    owe(&mut c.owed, serial, Owed { staging, textures, ..Default::default() });
                                     OWING.notify_one();
                                     serial
                                 }

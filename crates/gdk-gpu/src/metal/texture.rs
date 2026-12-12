@@ -2483,67 +2483,146 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
             return Some(t.clone());
         }
     }
-    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::default);
-    let mut more = 0;
-    let mut eff_min_mip = min_mip;
-    if let Some(t) = map.get(&key) {
-        // Resources at the same memory share its texture, but Metal fixes
-        // a texture's usage when it is made: a resource rendering into it
-        // or writing it in shaders where an earlier one did not needs one
-        // made with that usage too (rendering into one without faulted the
-        // GPU). Its contents are the title's to set first, as for any
-        // resource placed over others' memory.
-        if needed & !t.usage == 0 && !needs_mip_promotion(t, min_mip) {
-            if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
-                found_skipped(t, crate::follow_mip::Found::Alias);
-                t.gpu_written.store(true, Ordering::Relaxed);
+    let old_replaced = {
+        let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+        let map = map.get_or_insert_with(HashMap::default);
+        let mut more = 0;
+        let mut eff_min_mip = min_mip;
+        if let Some(t) = map.get(&key) {
+            // Resources at the same memory share its texture, but Metal fixes
+            // a texture's usage when it is made: a resource rendering into it
+            // or writing it in shaders where an earlier one did not needs one
+            // made with that usage too (rendering into one without faulted the
+            // GPU).
+            if needed & !t.usage == 0 && !needs_mip_promotion(t, min_mip) {
+                if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
+                    found_skipped(t, crate::follow_mip::Found::Alias);
+                    t.gpu_written.store(true, Ordering::Relaxed);
+                }
+                let f = crate::frame::current();
+                if t.last_used.load(Ordering::Relaxed) != f {
+                    t.last_used.store(f, Ordering::Relaxed);
+                }
+                return Some(t.clone());
             }
-            let f = crate::frame::current();
-            if t.last_used.load(Ordering::Relaxed) != f {
-                t.last_used.store(f, Ordering::Relaxed);
-            }
-            return Some(t.clone());
+            more = t.usage;
+            eff_min_mip = eff_min_mip.min(t.srv_base_mip);
         }
-        more = t.usage;
-        eff_min_mip = eff_min_mip.min(t.srv_base_mip);
+        if is_promoted_writable(&key.0)
+            && desc.sample_count.max(1) == 1
+            && format::shader_writable(pixel(desc))
+        {
+            more |= 2 | 0x10;
+        }
+        let t = Arc::new(make(memory, desc, more, eff_min_mip)?);
+        let inserted_new = map.insert(key, t.clone());
+        // Targets count too, as in `evict_unused`'s recount and the evictions.
+        TOTAL_TEX_BYTES.fetch_add(t.est_bytes, Ordering::Relaxed);
+        if let Some(old) = inserted_new {
+            TOTAL_TEX_BYTES
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(old.est_bytes))
+                })
+                .ok();
+            old.evicted.store(true, Ordering::Release);
+            Some((old, t))
+        } else {
+            let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+            by.get_or_insert_with(HashMap::default).entry(memory).or_default().push(key);
+            return Some(t);
+        }
+    };
+    let Some((old, t)) = old_replaced else {
+        unreachable!();
+    };
+    if (t.usage & 2) != 0 && (old.usage & 2) == 0 {
+        note_promoted_writable(key.0);
     }
-    let t = Arc::new(make(memory, desc, more, eff_min_mip)?);
-    let inserted_new = map.insert(key, t.clone());
-    // Targets count too, as in `evict_unused`'s recount and the evictions.
-    TOTAL_TEX_BYTES.fetch_add(t.est_bytes, Ordering::Relaxed);
-    if let Some(old) = inserted_new {
-        TOTAL_TEX_BYTES
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_sub(old.est_bytes))
-            })
-            .ok();
-        old.evicted.store(true, Ordering::Release);
-        static LOG_REMAKE: AtomicU64 = AtomicU64::new(0);
-        if LOG_REMAKE.fetch_add(1, Ordering::Relaxed) < 5 {
-            tracing::warn!(
-                memory = format_args!("{memory:#x}"),
-                old_format = old.format,
-                new_format = t.format,
-                w = t.width,
-                h = t.height,
-                d = t.depth_or_layers,
-                old_samples = old.samples,
-                new_samples = t.samples,
-                old_usage = old.usage,
-                new_usage = t.usage,
-                flags = desc.flags,
-                "metal: texture remade"
-            );
+    // Preserve live GPU-rendered contents when promoting a compressed pure
+    // render target to add `ShaderWrite` / `PixelFormatView` for an aliased UAV
+    // (or any same-shape GPU target remake), ahead of the upcoming command batch.
+    let old_gpu_live = old.target || old.gpu_written.load(Ordering::Relaxed);
+    if old_gpu_live
+        && old.format == t.format
+        && old.kind == t.kind
+        && old.width == t.width
+        && old.height == t.height
+        && old.depth_or_layers == t.depth_or_layers
+        && old.samples == t.samples
+        && old.base_mip == t.base_mip
+        && old.mips == t.mips
+    {
+        let mut s = Stream::default();
+        let slices = if t.kind == kind::THREE { 1 } else { t.depth_or_layers.max(1) };
+        let phys_levels = t.mips.saturating_sub(t.base_mip).max(1);
+        for slice in 0..slices {
+            for phys_level in 0..phys_levels {
+                let logical = t.base_mip + phys_level;
+                let mw = (t.width >> logical).max(1);
+                let mh = (t.height >> logical).max(1);
+                let md = if t.kind == kind::THREE {
+                    (t.depth_or_layers >> logical).max(1)
+                } else {
+                    1
+                };
+                s.copy_texture(
+                    (old.handle, phys_level, slice),
+                    [0, 0, 0],
+                    [mw, mh, md],
+                    (t.handle, phys_level, slice),
+                    [0, 0, 0],
+                );
+            }
         }
-        // All texture heap slots (including targets) are pinned per slot in
-        // `MetalHeap::slot_locks`, so remade textures drop safely once no slot
-        // or in-flight command buffer holds them.
-    } else {
-        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-        by.get_or_insert_with(HashMap::default).entry(memory).or_default().push(key);
+        t.gpu_written.store(true, Ordering::Relaxed);
+        let prev_w = old.written.load(Ordering::Relaxed);
+        if prev_w != u64::MAX {
+            t.written.store(prev_w, Ordering::Relaxed);
+        }
+        super::queue::enqueue_texture_copy(s, vec![old.clone(), t.clone()]);
+    }
+    if old.live_slots.load(Ordering::Acquire) > 0 {
+        crate::descriptor::metal::invalidate_remade_texture_slots(old.handle);
+    }
+    static LOG_REMAKE: AtomicU64 = AtomicU64::new(0);
+    if LOG_REMAKE.fetch_add(1, Ordering::Relaxed) < 5 {
+        tracing::warn!(
+            memory = format_args!("{memory:#x}"),
+            old_format = old.format,
+            new_format = t.format,
+            w = t.width,
+            h = t.height,
+            d = t.depth_or_layers,
+            old_samples = old.samples,
+            new_samples = t.samples,
+            old_usage = old.usage,
+            new_usage = t.usage,
+            flags = desc.flags,
+            copied = old_gpu_live,
+            "metal: texture remade"
+        );
     }
     Some(t)
+}
+
+/// Memory keys of pure render targets that were lazily promoted to
+/// `ShaderWrite` so future recreations receive `ShaderWrite` upfront.
+static PROMOTED_WRITABLE: Mutex<Option<crate::fx::FxHashSet<MemoryKey>>> = Mutex::new(None);
+
+fn note_promoted_writable(key: MemoryKey) {
+    let mut g = PROMOTED_WRITABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let set = g.get_or_insert_with(crate::fx::FxHashSet::default);
+    if set.len() < 4096 {
+        set.insert(key);
+    }
+}
+
+fn is_promoted_writable(key: &MemoryKey) -> bool {
+    PROMOTED_WRITABLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(key))
 }
 
 /// Textures replaced by one with more usage (heap slots may still name them).
@@ -2569,11 +2648,13 @@ fn atomic_usage(raw_format: u64, samples: u32, usage: u64) -> u64 {
     }
 }
 
-/// `MACBOX_METAL_RT_COMPRESS` (default OFF; `=1` omits speculative
-/// `MTLTextureUsageShaderWrite` on pure render targets).
+/// `MACBOX_METAL_RT_COMPRESS` (default ON; `=0` restores speculative
+/// `MTLTextureUsageShaderWrite` on pure render targets). Pure render targets
+/// omit `ShaderWrite` so Apple Silicon retains lossless TBDR compression, and
+/// lazily promote via GPU blit + heap-slot invalidation if later aliased as a UAV.
 pub(crate) fn rt_compress_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("MACBOX_METAL_RT_COMPRESS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("MACBOX_METAL_RT_COMPRESS").is_none_or(|v| v != "0"))
 }
 
 /// `MACBOX_METAL_RT_NO_PFV` (default ON; `=0` disables and restores
@@ -2676,9 +2757,11 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
     // upfront so aliased UAVs never force a remake, while leaving depth/stencil
     // and read-only sampled textures without ShaderWrite so Apple Silicon keeps
     // lossless compression (and never requests invalid depth ShaderWrite).
-    // With `MACBOX_METAL_RT_COMPRESS=1` (opt-in; default OFF), omit
-    // speculative ShaderWrite on pure render targets (keeping it for UNORDERED
-    // and RGB9E5) so Apple7-9 GPUs retain lossless TBDR render-target compression.
+    // With `MACBOX_METAL_RT_COMPRESS` (default ON; `=0` disables), omit
+    // speculative ShaderWrite on pure render targets (keeping it for UNORDERED,
+    // RGB9E5, and previously promoted targets) so Apple7-9 GPUs retain lossless
+    // TBDR render-target compression, lazily promoting with a GPU blit if an
+    // aliased UAV is bound later.
     let rt_compress = rt_compress_enabled();
     let target = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 || more & 4 != 0;
     let upfront_write = if samples == 1
@@ -6473,6 +6556,84 @@ mod tests {
         drop(mem);
         assert_eq!(fm::get(C::Dropped), dropped + 1);
         assert_eq!(fm::get(C::DroppedBytes), bytes + want);
+    }
+
+    #[test]
+    fn lazy_rt_to_uav_promotion_preserves_rendered_pixels_and_refreshes_heap_slots() {
+        needs_bridge!("lazy_rt_to_uav_promotion_preserves_rendered_pixels_and_refreshes_heap_slots");
+        let m = crate::metal::metal().expect("Metal backend");
+        // Unique synthetic memory address so this test cannot collide with others.
+        let mem = 0x7FFF_1234_0000usize;
+        let res = crate::resource::test_texture(8, 8, 28, 0); // RGBA8_UNORM
+        let (_, mut rt_desc) = crate::resource::texture_memory(res).expect("test texture desc");
+        rt_desc.dimension = TEXTURE_2D;
+        rt_desc.width = 8;
+        rt_desc.height = 8;
+        rt_desc.depth_or_array_size = 1;
+        rt_desc.mip_levels = 1;
+        rt_desc.sample_count = 1;
+        rt_desc.format = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
+        rt_desc.flags = RENDER_TARGET;
+
+        // 1. Pure RT starts compressed (no speculative ShaderWrite when RT_COMPRESS is on).
+        let rt = texture_of(mem, &rt_desc, 0).expect("pure RT");
+        if rt_compress_enabled() {
+            assert_eq!(rt.usage & 2, 0, "pure RT should omit ShaderWrite for TBDR compression");
+        }
+
+        // 2. Render (clear) a distinct non-zero colour into the compressed RT on GPU.
+        let mut clear_stream = Stream::default();
+        clear_stream.pass(
+            &[(
+                crate::metal::stream::Attachment {
+                    texture: rt.handle,
+                    level: 0,
+                    slice: 0,
+                    load: 1,  // Attachment load: clear (MTLLoadActionClear)
+                    store: 0, // Attachment store: store (MTLStoreActionStore)
+                },
+                [64.0 / 255.0, 128.0 / 255.0, 192.0 / 255.0, 1.0],
+            )],
+            None,
+            None,
+            (8, 8),
+            1,
+            1,
+        );
+        clear_stream.end_pass();
+        let clear_serial = m.submit(&mut clear_stream).expect("submit clear");
+        assert!(m.wait(clear_serial, std::time::Duration::from_secs(5)) >= clear_serial);
+
+        // 3. Alias the exact same memory as a UAV -> triggers lazy promotion + GPU blit.
+        let mut uav_desc = rt_desc.clone();
+        uav_desc.flags = RENDER_TARGET | UNORDERED;
+        let promoted = texture_of(mem, &uav_desc, 0).expect("promoted UAV texture");
+        assert_ne!(promoted.usage & 2, 0, "promoted texture must have ShaderWrite");
+        if rt_compress_enabled() {
+            assert_ne!(promoted.handle, rt.handle, "promoted texture must be a fresh Metal texture");
+            assert!(rt.is_evicted(), "old compressed RT must be marked evicted");
+            let key = crate::resource::memory_key(mem as u64, &rt_desc).expect("memory key");
+            assert!(is_promoted_writable(&key), "memory key must remember ShaderWrite promotion");
+        }
+
+        // 4. Flush the enqueued GPU promotion blit and read back pixels from `promoted`.
+        crate::metal::queue::flush_submits();
+        let rb = m.new_buffer(256 * 8).expect("readback buffer");
+        let mut dl = Stream::default();
+        dl.download(promoted.handle, 0, 0, [0, 0, 0], [8, 8, 1], rb.handle, 0, 256, 256 * 8);
+        let dl_serial = m.submit(&mut dl).expect("submit download");
+        assert!(m.wait(dl_serial, std::time::Duration::from_secs(5)) >= dl_serial);
+
+        // SAFETY: GPU download completed; `rb.cpu` holds 8 rows x 256 bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(rb.cpu as *const u8, 256 * 8) };
+        for y in 0..8 {
+            for x in 0..8 {
+                let px = &bytes[y * 256 + x * 4..y * 256 + x * 4 + 4];
+                assert_eq!(px, &[64, 128, 192, 255], "pixel ({x},{y}) lost during RT->UAV promotion");
+            }
+        }
+        m.release(rb.handle);
+        forget_at(mem as u64);
     }
 
     #[cfg(target_arch = "arm64ec")]

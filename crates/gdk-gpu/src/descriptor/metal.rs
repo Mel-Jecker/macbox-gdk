@@ -4228,6 +4228,43 @@ pub(crate) fn evict_textures(targets: &[Arc<crate::metal::texture::MetalTexture>
     drop(dropped);
 }
 
+/// Lock-free invalidation of live heap slots still referencing `old_handle`
+/// after a texture was remade (e.g. lazy RT-to-UAV promotion under
+/// `MACBOX_METAL_RT_COMPRESS`). Safe to call from inside `texture_of` even when
+/// a caller holds one `slot_locks` stripe: never acquires `slot_locks`, and
+/// queues matching indices into `forgotten` so the upcoming `sync_forgotten`
+/// re-mirrors them to the promoted texture before the next GPU submission.
+pub(crate) fn invalidate_remade_texture_slots(old_handle: u64) {
+    if old_handle == 0 {
+        return;
+    }
+    let heaps: Vec<Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flatten().filter_map(|(_, w)| w.upgrade()).collect()
+    };
+    for h in heaps {
+        let mut matched: Vec<u32> = Vec::new();
+        for (wi, word) in h.tex_bits.iter().enumerate() {
+            let mut bits = word.load(Ordering::Acquire);
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = wi * 64 + tz;
+                if idx < h.slot_tex_root.len()
+                    && h.slot_tex_root[idx].load(Ordering::Acquire) == old_handle
+                {
+                    h.keys[idx].store(FORGOTTEN_KEY, Ordering::Release);
+                    matched.push(idx as u32);
+                }
+            }
+        }
+        if !matched.is_empty() {
+            h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend(matched);
+            h.forgotten_epoch.store(u64::MAX, Ordering::Release);
+        }
+    }
+}
+
 /// The address a slot waits on for a view of `size` bytes at `address` that
 /// was cut short: the first address of the range no wrap holds (a wrap
 /// arriving there wakes the slot). 0 where wraps hold all of it.
@@ -5710,5 +5747,33 @@ mod tests {
         assert!(has_live_typed_range(base, 64), "refcount 2 -> 1 stays live");
         live_typed_range_sub(base, 256);
         assert!(!has_live_typed_range(base, 64), "refcount 1 -> 0 clears range");
+    }
+
+    #[test]
+    fn invalidate_remade_texture_slots_marks_only_matching_slots_forgotten() {
+        let name = "invalidate_remade_texture_slots_marks_only_matching_slots_forgotten";
+        let Some(h) = MetalHeap::new(false, 16) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        const OLD_HANDLE: u64 = 0xDEAD_BEEF_0001;
+        const OTHER_HANDLE: u64 = 0xDEAD_BEEF_0002;
+        h.keys[3].store(111, Ordering::Release);
+        h.keys[7].store(222, Ordering::Release);
+        h.keys[9].store(333, Ordering::Release);
+        h.slot_tex_root[3].store(OLD_HANDLE, Ordering::Release);
+        h.slot_tex_root[7].store(OTHER_HANDLE, Ordering::Release);
+        h.slot_tex_root[9].store(OLD_HANDLE, Ordering::Release);
+        h.tex_bits[0].fetch_or((1u64 << 3) | (1u64 << 7) | (1u64 << 9), Ordering::Release);
+        h.forgotten_epoch.store(0, Ordering::Release);
+
+        invalidate_remade_texture_slots(OLD_HANDLE);
+
+        assert_eq!(h.keys[3].load(Ordering::Acquire), FORGOTTEN_KEY);
+        assert_eq!(h.keys[7].load(Ordering::Acquire), 222, "unrelated texture slot must stay cached");
+        assert_eq!(h.keys[9].load(Ordering::Acquire), FORGOTTEN_KEY);
+        assert_eq!(h.forgotten_epoch.load(Ordering::Acquire), u64::MAX);
+        let fg = h.forgotten.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(fg.contains(&3) && fg.contains(&9) && !fg.contains(&7));
     }
 }

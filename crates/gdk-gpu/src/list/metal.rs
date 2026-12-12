@@ -485,7 +485,7 @@ struct ComputeWave {
     pending_barrier_flags: u64,
     /// Concrete Metal handles for deferred resource-scoped barriers (`(handle, Option<(va, gpu, len)>)`).
     pending_barrier_res: Vec<(Handle, Option<(u64, u64, u64)>)>,
-    /// True once any global or >8-resource barrier merged into `pending_barrier_scope`.
+    /// True once any global or >`Stream::MAX_BARRIER_RESOURCES` barrier merged into `pending_barrier_scope`.
     pending_barrier_global: bool,
     /// True if any deferred buffer barrier overlapped a live typed-buffer view.
     pending_barrier_typed: bool,
@@ -546,14 +546,14 @@ impl ComputeWave {
         if self.pending_barrier_global {
             return;
         }
-        if res.is_empty() || res.len() > 8 {
+        if res.is_empty() || res.len() > Stream::MAX_BARRIER_RESOURCES {
             self.pending_barrier_global = true;
             self.pending_barrier_res.clear();
             return;
         }
         for &item in res {
             if !self.pending_barrier_res.iter().any(|&x| x == item) {
-                if self.pending_barrier_res.len() >= 8 {
+                if self.pending_barrier_res.len() >= Stream::MAX_BARRIER_RESOURCES {
                     self.pending_barrier_global = true;
                     self.pending_barrier_res.clear();
                     return;
@@ -655,7 +655,7 @@ impl ComputeWave {
             } else if !self.buf_write_handles_overflow {
                 for &item in &acc.buf_write_handles {
                     if !self.buf_write_handles.iter().any(|&(h, _)| h == item.0) {
-                        if self.buf_write_handles.len() >= 8 {
+                        if self.buf_write_handles.len() >= Stream::MAX_BARRIER_RESOURCES {
                             self.buf_write_handles_overflow = true;
                             self.buf_write_handles.clear();
                             break;
@@ -1241,8 +1241,8 @@ impl Recording {
         if self.pass.is_some() && flags & Stream::BARRIER_NO_INDIRECT_BIT == 0 {
             self.pass_saw_ind_barrier = true;
         }
-        if !res.is_empty() && res.len() <= 8 {
-            let mut handles = [0u64; 8];
+        if !res.is_empty() && res.len() <= Stream::MAX_BARRIER_RESOURCES {
+            let mut handles = [0u64; Stream::MAX_BARRIER_RESOURCES];
             for (i, &(h, _)) in res.iter().enumerate() {
                 handles[i] = h;
             }
@@ -1556,7 +1556,7 @@ impl Recording {
                                     acc.buf_writes.push(range);
                                     if pl.handle != 0 && pl.left as u64 >= len && !acc.buf_write_handles_overflow {
                                         if !acc.buf_write_handles.iter().any(|&(h, _)| h == pl.handle) {
-                                            if acc.buf_write_handles.len() < 8 {
+                                            if acc.buf_write_handles.len() < Stream::MAX_BARRIER_RESOURCES {
                                                 acc.buf_write_handles.push((pl.handle, Some((address, len))));
                                             } else {
                                                 acc.buf_write_handles_overflow = true;

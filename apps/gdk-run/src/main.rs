@@ -150,7 +150,29 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static ALLOC: gdk_gpu::Counting<mimalloc::MiMalloc> = gdk_gpu::Counting(mimalloc::MiMalloc);
 
+/// mimalloc v3 option IDs (`libmimalloc-sys` 0.1.49 / `mimalloc` 0.1.52):
+/// `mi_option_purge_delay = 15`, `mi_option_page_commit_on_demand = 40`.
+/// Recheck both when bumping `libmimalloc-sys`.
+const MI_OPTION_PURGE_DELAY: i32 = 15;
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+
+unsafe extern "C" {
+    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+}
+
+/// Tunes mimalloc defaults to purge freed pages after 200 ms (instead of v3's
+/// 1000 ms) and commit page memory on demand, lowering unified-memory footprint
+/// without overriding explicit `MIMALLOC_*` environment variables.
+fn tune_allocator() {
+    // SAFETY: calls into linked mimalloc v3 with valid `mi_option_e` enum IDs.
+    unsafe {
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+    }
+}
+
 fn main() -> Result<()> {
+    tune_allocator();
     gdk_core::logging::init("info");
     // The audio recorder `run` starts for `MACBOX_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]

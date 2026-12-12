@@ -235,6 +235,10 @@ struct Emitter<'a> {
     buf_ptr_cache: HashMap<u32, (String, String, bool)>,
     /// Tracked GEP pointers: `Inst(id) -> (global_idx, index_v)`.
     geps: HashMap<u32, (u32, V)>,
+    /// Tracked `dx.op.allocateRayQuery` handles: `Inst(id) -> compile-time raw_flags`.
+    ray_queries: HashMap<u32, u32>,
+    /// True if the kernel uses `raytracing::intersection_query`.
+    need_raytracing: bool,
     /// Which system values are used (so we only declare needed kernel parameters).
     need_tid: bool,
     need_gid: bool,
@@ -295,6 +299,8 @@ impl<'a> Emitter<'a> {
             handles: HashMap::new(),
             buf_ptr_cache: HashMap::new(),
             geps: HashMap::new(),
+            ray_queries: HashMap::new(),
+            need_raytracing: false,
             need_tid: false,
             need_gid: false,
             need_ltid: false,
@@ -504,6 +510,14 @@ impl<'a> Emitter<'a> {
                             96 => self.need_flat_id = true,
                             111 => self.need_lane_id = true,
                             112 => self.need_simd_size = true,
+                            178 if fname == "dx.op.allocateRayQuery" => {
+                                let raw_flags = args
+                                    .get(1)
+                                    .and_then(|&v| self.const_u32(v))
+                                    .ok_or("rq_flags_non_const")?;
+                                self.ray_queries.insert(id, raw_flags);
+                                self.need_raytracing = true;
+                            }
                             _ => {
                                 for &a in args.iter().skip(1) {
                                     self.note_use_in(a, b);
@@ -594,6 +608,7 @@ impl<'a> Emitter<'a> {
         self.emit_const_globals()?;
         self.emit_kernel_sig();
         self.emit_lds_globals()?;
+        self.emit_ray_query_decls();
         self.emit_hoisted_decls()?;
 
         if self.rpo.len() == 1 && matches!(self.m.blocks[self.rpo[0]].term, Some(Term::Ret) | None) {
@@ -1134,6 +1149,31 @@ static inline uint msl_f32_to_f16(float x) {\n\
 static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x & 0xffffu))); }\n\
 \n",
         );
+        if self.need_raytracing {
+            self.out.push_str(
+                "using namespace raytracing;\n\
+struct MslAsHeader {\n\
+    instance_acceleration_structure as;\n\
+    ulong contrib_addr;\n\
+};\n\
+static inline intersection_params msl_ray_params(uint flags) {\n\
+    intersection_params ip;\n\
+    if (flags & 0x1u) ip.force_opacity(forced_opacity::opaque);\n\
+    else if (flags & 0x2u) ip.force_opacity(forced_opacity::non_opaque);\n\
+    if (flags & 0x4u) ip.accept_any_intersection(true);\n\
+    if (flags & 0x10u) ip.set_triangle_cull_mode(triangle_cull_mode::back);\n\
+    else if (flags & 0x20u) ip.set_triangle_cull_mode(triangle_cull_mode::front);\n\
+    if (flags & 0x200u) ip.assume_geometry_type(geometry_type::triangle);\n\
+    return ip;\n\
+}\n\
+static inline uint msl_rq_contrib(const device MslAsHeader *hdr, uint inst_idx) {\n\
+    return (hdr != nullptr && hdr->contrib_addr != 0ull)\n\
+        ? reinterpret_cast<const device uint *>(hdr->contrib_addr)[inst_idx]\n\
+        : 0u;\n\
+}\n\
+\n",
+            );
+        }
         Ok(())
     }
 
@@ -1213,10 +1253,25 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
         Ok(())
     }
 
+    fn emit_ray_query_decls(&mut self) {
+        if self.ray_queries.is_empty() {
+            return;
+        }
+        let mut ids: Vec<u32> = self.ray_queries.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let _ = writeln!(self.out, "    intersection_query<triangle_data, instancing> _rq{id};");
+            let _ = writeln!(self.out, "    const device MslAsHeader *_rqh{id} = nullptr;");
+        }
+    }
+
     fn emit_hoisted_decls(&mut self) -> Result<(), &'static str> {
         let mut ids: Vec<u32> = self.hoisted.iter().copied().collect();
         ids.sort_unstable();
         for id in ids {
+            if self.ray_queries.contains_key(&id) {
+                continue;
+            }
             let mty = self.classify_ty(self.m.insts[id as usize].ty);
             let Some(ct) = mty.c_type() else {
                 continue;
@@ -1628,6 +1683,13 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
             return Err("handle_non_inst");
         };
         self.handles.get(&id).ok_or("handle_unknown")
+    }
+
+    fn rq_of(&self, v: V) -> Result<(u32, u32), &'static str> {
+        let V::Inst(id) = v else {
+            return Err("rq_non_inst");
+        };
+        self.ray_queries.get(&id).copied().map(|flags| (id, flags)).ok_or("rq_unknown")
     }
 
     /// Emit code defining `ulong _ptr = ...; uint _sz = ...;` for a raw/structured buffer handle.
@@ -2809,6 +2871,154 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 }
             }
 
+            // --- Inline Hardware RayQuery (178..215) ---
+            178 => {}
+            179 => {
+                // dx.op.rayQuery_TraceRayInline(179, rq, handle, dyn_flags, mask, ox, oy, oz, tmin, dx, dy, dz, tmax)
+                if args.len() < 13 {
+                    return Err("rq_trace_args");
+                }
+                let (rq_id, static_flags) = self.rq_of(args[1])?;
+                let h = self.handle_of(args[2])?.clone();
+                if h.kind() != 16 {
+                    return Err("rq_handle_not_rtas");
+                }
+                let (ptr, _, _) = self.emit_buf_ptr(args[2], &h, ind, false)?;
+                let dyn_flags = self.val_expr(args[3])?;
+                let mask = self.val_expr(args[4])?;
+                let ox = self.val_expr(args[5])?;
+                let oy = self.val_expr(args[6])?;
+                let oz = self.val_expr(args[7])?;
+                let tmin = self.val_expr(args[8])?;
+                let dx = self.val_expr(args[9])?;
+                let dy = self.val_expr(args[10])?;
+                let dz = self.val_expr(args[11])?;
+                let tmax = self.val_expr(args[12])?;
+                let _ = writeln!(self.out, "{ind}_rqh{rq_id} = reinterpret_cast<const device MslAsHeader *>({ptr});");
+                let _ = writeln!(
+                    self.out,
+                    "{ind}if (_rqh{rq_id} != nullptr) {{ _rq{rq_id}.reset(ray(float3({ox}, {oy}, {oz}), float3({dx}, {dy}, {dz}), {tmin}, {tmax}), _rqh{rq_id}->as, {mask}, msl_ray_params({static_flags}u | ({dyn_flags}))); }}"
+                );
+            }
+            180 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(id, MslTy::Bool, ind, format!("(_rqh{rq_id} != nullptr && _rq{rq_id}.next())"))?;
+            }
+            181 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                let _ = writeln!(self.out, "{ind}if (_rqh{rq_id} != nullptr) {{ _rq{rq_id}.abort(); }}");
+            }
+            182 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                let _ = writeln!(
+                    self.out,
+                    "{ind}if (_rqh{rq_id} != nullptr) {{ _rq{rq_id}.commit_triangle_intersection(); }}"
+                );
+            }
+            184 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(
+                    id,
+                    MslTy::U32,
+                    ind,
+                    format!(
+                        "((_rqh{rq_id} != nullptr && _rq{rq_id}.get_committed_intersection_type() == intersection_type::triangle) ? 1u : 0u)"
+                    ),
+                )?;
+            }
+            185 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(
+                    id,
+                    MslTy::U32,
+                    ind,
+                    format!(
+                        "((_rqh{rq_id} != nullptr && _rq{rq_id}.get_candidate_intersection_type() == intersection_type::triangle) ? 0u : 1u)"
+                    ),
+                )?;
+            }
+            191 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(id, MslTy::Bool, ind, format!("_rq{rq_id}.is_candidate_triangle_front_facing()"))?;
+            }
+            192 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(id, MslTy::Bool, ind, format!("_rq{rq_id}.is_committed_triangle_front_facing()"))?;
+            }
+            193 | 194 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                let comp = self.const_u32(args[2]).ok_or("rq_bary_comp")?;
+                let axis = match comp {
+                    0 => "x",
+                    1 => "y",
+                    _ => return Err("rq_bary_comp_oob"),
+                };
+                let method = if opcode == 194 {
+                    "get_committed_triangle_barycentric_coord"
+                } else {
+                    "get_candidate_triangle_barycentric_coord"
+                };
+                self.emit_simple(id, MslTy::F32, ind, format!("_rq{rq_id}.{method}().{axis}"))?;
+            }
+            199 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(id, MslTy::F32, ind, format!("_rq{rq_id}.get_candidate_triangle_distance()"))?;
+            }
+            200 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(id, MslTy::F32, ind, format!("_rq{rq_id}.get_committed_distance()"))?;
+            }
+            201 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(id, MslTy::U32, ind, format!("_rq{rq_id}.get_candidate_instance_id()"))?;
+            }
+            202 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(id, MslTy::U32, ind, format!("_rq{rq_id}.get_candidate_user_instance_id()"))?;
+            }
+            203 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(id, MslTy::U32, ind, format!("_rq{rq_id}.get_candidate_geometry_id()"))?;
+            }
+            204 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(id, MslTy::U32, ind, format!("_rq{rq_id}.get_candidate_primitive_id()"))?;
+            }
+            207 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(id, MslTy::U32, ind, format!("_rq{rq_id}.get_committed_instance_id()"))?;
+            }
+            208 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(id, MslTy::U32, ind, format!("_rq{rq_id}.get_committed_user_instance_id()"))?;
+            }
+            209 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(id, MslTy::U32, ind, format!("_rq{rq_id}.get_committed_geometry_id()"))?;
+            }
+            210 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(id, MslTy::U32, ind, format!("_rq{rq_id}.get_committed_primitive_id()"))?;
+            }
+            214 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(
+                    id,
+                    MslTy::U32,
+                    ind,
+                    format!("msl_rq_contrib(_rqh{rq_id}, _rq{rq_id}.get_candidate_instance_id())"),
+                )?;
+            }
+            215 => {
+                let (rq_id, _) = self.rq_of(args[1])?;
+                self.emit_simple(
+                    id,
+                    MslTy::U32,
+                    ind,
+                    format!("msl_rq_contrib(_rqh{rq_id}, _rq{rq_id}.get_committed_instance_id())"),
+                )?;
+            }
+
             _ => return Err("unsupported_dx_op"),
         }
         Ok(())
@@ -3152,4 +3362,175 @@ mod tests {
             Err("reducible_cfg_too_large")
         );
     }
+
+    #[test]
+    fn ray_query_opaque_and_candidate_emit_native_msl() {
+        let opaque = super::synthetic_rayquery_msl_for_test(false)
+            .expect("opaque RayQuery module emits Direct MSL");
+        assert!(opaque.contains("using namespace raytracing;"), "{opaque}");
+        assert!(opaque.contains("intersection_query<triangle_data, instancing>"), "{opaque}");
+        assert!(opaque.contains(".reset(ray("), "{opaque}");
+        assert!(opaque.contains(".next()"), "{opaque}");
+        assert!(opaque.contains("get_committed_intersection_type()"), "{opaque}");
+        assert!(opaque.contains("get_committed_distance()"), "{opaque}");
+        assert!(opaque.contains("get_committed_user_instance_id()"), "{opaque}");
+        assert!(opaque.contains("msl_rq_contrib("), "{opaque}");
+
+        let cand = super::synthetic_rayquery_msl_for_test(true)
+            .expect("candidate-body RayQuery module emits Direct MSL");
+        assert!(cand.contains("commit_triangle_intersection()"), "{cand}");
+        assert!(cand.contains("get_candidate_triangle_distance()"), "{cand}");
+        assert!(cand.contains("is_candidate_triangle_front_facing()"), "{cand}");
+    }
+}
+
+/// Builds a synthetic compute `bitcode::Module` exercising DXIL inline `RayQuery`
+/// (opaque when `candidate_loop` is false, or `FORCE_NON_OPAQUE` candidate loop
+/// when true) and lowers it via [`emit_compute_msl`]. Used by both unit tests and
+/// live Metal hardware RT verification in `gdk-gpu`.
+#[doc(hidden)]
+pub fn synthetic_rayquery_msl_for_test(candidate_loop: bool) -> Result<String, &'static str> {
+    use super::Attr;
+
+    let mut m = Module::default();
+    let void = m.void();
+    let i1 = m.int(1);
+    let i8t = m.int(8);
+    let i32t = m.int(32);
+    let f32t = m.float();
+    let i8_ptr = m.ptr(i8t);
+    let handle_ty = m.named_struct("dx.types.Handle", vec![i8_ptr]);
+    let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+
+    let ty_tid = m.func_ty(i32t, vec![i32t, i32t]);
+    let f_tid = m.function("dx.op.threadId.i32", ty_tid, Some(Attr::ReadNone), false);
+    let ty_heap = m.func_ty(handle_ty, vec![i32t, i32t, i1, i1]);
+    let f_heap = m.function("dx.op.createHandleFromHeap", ty_heap, Some(Attr::ReadNone), false);
+    let ty_ann = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+    let f_ann = m.function("dx.op.annotateHandle", ty_ann, Some(Attr::ReadNone), false);
+    let ty_alloc = m.func_ty(i32t, vec![i32t, i32t]);
+    let f_alloc_rq = m.function("dx.op.allocateRayQuery", ty_alloc, Some(Attr::NoUnwind), false);
+    let ty_trace = m.func_ty(
+        void,
+        vec![i32t, i32t, handle_ty, i32t, i32t, f32t, f32t, f32t, f32t, f32t, f32t, f32t, f32t],
+    );
+    let f_trace = m.function("dx.op.rayQuery_TraceRayInline", ty_trace, Some(Attr::NoUnwind), false);
+    let ty_proceed = m.func_ty(i1, vec![i32t, i32t]);
+    let f_proceed = m.function("dx.op.rayQuery_Proceed.i1", ty_proceed, Some(Attr::NoUnwind), false);
+    let ty_commit = m.func_ty(void, vec![i32t, i32t]);
+    let f_commit = m.function("dx.op.rayQuery_CommitNonOpaqueTriangleHit", ty_commit, Some(Attr::NoUnwind), false);
+    let ty_state_i32 = m.func_ty(i32t, vec![i32t, i32t]);
+    let f_state_i32 = m.function("dx.op.rayQuery_StateScalar.i32", ty_state_i32, Some(Attr::ReadOnly), false);
+    let ty_state_f32 = m.func_ty(f32t, vec![i32t, i32t]);
+    let f_state_f32 = m.function("dx.op.rayQuery_StateScalar.f32", ty_state_f32, Some(Attr::ReadOnly), false);
+    let ty_state_i1 = m.func_ty(i1, vec![i32t, i32t]);
+    let f_state_i1 = m.function("dx.op.rayQuery_StateScalar.i1", ty_state_i1, Some(Attr::ReadOnly), false);
+    let ty_store = m.func_ty(void, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+    let f_store = m.function("dx.op.rawBufferStore.i32", ty_store, Some(Attr::NoUnwind), false);
+
+    let entry = m.new_block();
+    let zero = m.i32(0);
+    let one = m.i32(1);
+    let fls = m.bool(false);
+    let op_tid = m.i32(93);
+    let tid = m.call(entry, f_tid, vec![op_tid, zero]);
+
+    // Slot 0 = TLAS (kind 16), Slot 1 = RWByteAddressBuffer (kind 11 | UAV 0x1000).
+    let op_heap = m.i32(218);
+    let op_ann = m.i32(216);
+    let raw_tlas = m.call(entry, f_heap, vec![op_heap, zero, fls, fls]);
+    let k16 = m.i32(16);
+    let p_tlas = m.aggregate(props_ty, &[k16, zero]);
+    let h_tlas = m.call(entry, f_ann, vec![op_ann, raw_tlas, p_tlas]);
+
+    let raw_out = m.call(entry, f_heap, vec![op_heap, one, fls, fls]);
+    let k11_uav = m.i32(11 | 0x1000);
+    let p_out = m.aggregate(props_ty, &[k11_uav, zero]);
+    let h_out = m.call(entry, f_ann, vec![op_ann, raw_out, p_out]);
+
+    let raw_flags = if candidate_loop { 0x2 | 0x200 } else { 0x1 | 0x200 };
+    let op_alloc = m.i32(178);
+    let c_flags = m.i32(raw_flags);
+    let rq = m.call(entry, f_alloc_rq, vec![op_alloc, c_flags]);
+
+    // Thread 0 shoots (0,0,0) -> (0,0,1); thread 1 shoots (10,10,0) -> (0,0,1).
+    let is_zero = m.cmp(entry, pred::EQ, tid, zero);
+    let f0 = m.f32(0.0f32.to_bits());
+    let f10 = m.f32(10.0f32.to_bits());
+    let ox = m.select(entry, is_zero, f0, f10);
+    let oy = ox;
+    let oz = f0;
+    let tmin = m.f32(0.001f32.to_bits());
+    let dx = f0;
+    let dy = f0;
+    let dz = m.f32(1.0f32.to_bits());
+    let tmax = m.f32(100.0f32.to_bits());
+    let op_trace = m.i32(179);
+    let c_mask = m.i32(0xFF);
+    m.call(
+        entry,
+        f_trace,
+        vec![op_trace, rq, h_tlas, zero, c_mask, ox, oy, oz, tmin, dx, dy, dz, tmax],
+    );
+
+    let op_proceed = m.i32(180);
+    let after = if candidate_loop {
+        let lp = m.new_block();
+        let body = m.new_block();
+        let done = m.new_block();
+        m.terminate(entry, Term::Br(lp));
+        let more = m.call(lp, f_proceed, vec![op_proceed, rq]);
+        m.terminate(lp, Term::CondBr(more, body, done));
+        let op_ct = m.i32(199);
+        let op_cff = m.i32(191);
+        let op_commit = m.i32(182);
+        let _cand_t = m.call(body, f_state_f32, vec![op_ct, rq]);
+        let _cand_ff = m.call(body, f_state_i1, vec![op_cff, rq]);
+        m.call(body, f_commit, vec![op_commit, rq]);
+        m.terminate(body, Term::Br(lp));
+        done
+    } else {
+        let _ = m.call(entry, f_proceed, vec![op_proceed, rq]);
+        entry
+    };
+
+    let op_status = m.i32(184);
+    let op_rt = m.i32(200);
+    let op_contrib = m.i32(215);
+    let op_uid = m.i32(208);
+    let status = m.call(after, f_state_i32, vec![op_status, rq]);
+    let hit_b = m.cmp(after, pred::EQ, status, one);
+    let hit_u = m.select(after, hit_b, one, zero);
+    let t_raw = m.call(after, f_state_f32, vec![op_rt, rq]);
+    let f_neg1 = m.f32((-1.0f32).to_bits());
+    let t_val = m.select(after, hit_b, t_raw, f_neg1);
+    let t_bits = m.cast(after, Cast::Bitcast, t_val, i32t);
+    let contrib_raw = m.call(after, f_state_i32, vec![op_contrib, rq]);
+    let contrib = m.select(after, hit_b, contrib_raw, zero);
+    let uid_raw = m.call(after, f_state_i32, vec![op_uid, rq]);
+    let uid = m.select(after, hit_b, uid_raw, zero);
+
+    let c16 = m.i32(16);
+    let off = m.bin(after, Bin::Mul, tid, c16);
+    let undef = m.undef(i32t);
+    let op_store = m.i32(140);
+    let wmask = m.i8(0xf);
+    let align4 = m.i32(4);
+    m.call(
+        after,
+        f_store,
+        vec![op_store, h_out, off, undef, hit_u, t_bits, contrib, uid, wmask, align4],
+    );
+    m.terminate(after, Term::Ret);
+
+    emit_compute_msl(
+        &m,
+        &MslRootMap {
+            threads: [2, 1, 1],
+            ..Default::default()
+        },
+    )
 }

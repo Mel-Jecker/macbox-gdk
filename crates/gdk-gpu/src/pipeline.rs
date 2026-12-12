@@ -243,6 +243,75 @@ pub(crate) struct Translated {
     /// load (`buffer_load_format_*` / `tbuffer_load_format_*`), which is the
     /// only path that can sample a shadowed typed-buffer SRV.
     pub(crate) reads_typed_buffer: bool,
+    /// Translated DXIL bytecode; shed after pipeline compilation when
+    /// `cache_path` is persisted on disk and reloaded on demand if another
+    /// pipeline reuses the same shader.
+    dxil: Mutex<Option<Arc<[u8]>>>,
+    /// On-disk shader-cache entry holding this translation, if persisted.
+    cache_path: Option<std::path::PathBuf>,
+}
+
+/// Whether translated DXIL bytecodes are shed from memory once a host/Metal
+/// pipeline has been built (`MACBOX_SHED_DXIL=0` disables; default on).
+#[cfg(any(windows, test))]
+fn shed_dxil_enabled_from(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+#[cfg(windows)]
+fn shed_dxil_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| shed_dxil_enabled_from(std::env::var("MACBOX_SHED_DXIL").ok().as_deref()))
+}
+
+#[cfg(windows)]
+impl Translated {
+    pub(crate) fn new(
+        mut host: gdk_shader::emit::HostShader,
+        used: Vec<gdk_shader::UsedResource>,
+        reads_typed_buffer: bool,
+        cache_path: Option<std::path::PathBuf>,
+    ) -> Self {
+        let dxil = std::mem::take(&mut host.dxil);
+        Self {
+            host,
+            used,
+            reads_typed_buffer,
+            dxil: Mutex::new(Some(Arc::from(dxil))),
+            cache_path,
+        }
+    }
+
+    /// Returns the translated DXIL bytecode, reloading it from the on-disk
+    /// shader cache if it was previously shed.
+    pub(crate) fn dxil_bytes(&self) -> Option<Arc<[u8]>> {
+        if let Some(bytes) = self.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Some(Arc::clone(bytes));
+        }
+        let path = self.cache_path.as_deref()?;
+        crate::shader_cache::reload_cached_dxil(path).map(Arc::from)
+    }
+
+    /// Releases in-memory DXIL bytecode when it is safely backed by an on-disk
+    /// shader-cache entry and `MACBOX_SHED_DXIL` is enabled.
+    pub(crate) fn shed_dxil(&self) {
+        if !shed_dxil_enabled() {
+            return;
+        }
+        let Some(path) = self.cache_path.as_deref() else {
+            return;
+        };
+        if !path.is_file() {
+            return;
+        }
+        let mut slot = self.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+    }
 }
 
 #[cfg(windows)]
@@ -328,7 +397,8 @@ impl Shader {
                     let keep = link_mesh_outputs() && done.0.as_ref().is_ok_and(|t| {
                         self.stage == "pixel"
                             || (self.stage == "mesh"
-                                && gdk_shader::emit::mesh_outputs(&t.host.dxil)
+                                && t.dxil_bytes()
+                                    .and_then(|b| gdk_shader::emit::mesh_outputs(&b))
                                     .is_some_and(|o| o.bytes().max(o.metal_bytes()) > link_mesh_over()))
                     });
                     let need_counted_source = self.stage == "compute"
@@ -361,7 +431,9 @@ impl Shader {
                         // strip unused outputs down to Metal's limit, so log
                         // the standalone pre-link check at debug level instead.
                         use gdk_shader::emit::{METAL_MESH_OUTPUT_BYTES, mesh_outputs};
-                        if let Some(o) = mesh_outputs(&t.host.dxil)
+                        if let Some(o) = t
+                            .dxil_bytes()
+                            .and_then(|b| mesh_outputs(&b))
                             .filter(|o| o.bytes() > METAL_MESH_OUTPUT_BYTES)
                             .filter(|_| crate::shader_cache::under_wine())
                         {
@@ -504,17 +576,16 @@ fn translate(
     container: &[u8],
     options: Option<gdk_shader::emit::Options>,
 ) -> (Result<Translated, String>, bool) {
-    let (host, cached) = match options {
-        Some(options) => crate::shader_cache::host_shader_with(container, options),
-        None => crate::shader_cache::host_shader(container),
-    };
-    (host.and_then(|host| with_resources(container, host)), cached)
+    let opts = options.unwrap_or_else(crate::shader_cache::runtime_options);
+    let (host, cached, cache_path) = crate::shader_cache::host_shader_with_path(container, opts);
+    (host.and_then(|host| with_resources(container, host, cache_path)), cached)
 }
 
 #[cfg(windows)]
 fn with_resources(
     container: &[u8],
     host: gdk_shader::emit::HostShader,
+    cache_path: Option<std::path::PathBuf>,
 ) -> Result<Translated, String> {
     use gdk_shader::{Container, FourCC, HwStage};
     let c = Container::parse(container).map_err(|e| e.to_string())?;
@@ -544,7 +615,7 @@ fn with_resources(
             .unwrap_or((Vec::new(), false)),
         None => (Vec::new(), false),
     };
-    Ok(Translated { host, used, reads_typed_buffer })
+    Ok(Translated::new(host, used, reads_typed_buffer, cache_path))
 }
 
 #[cfg(windows)]
@@ -704,19 +775,21 @@ pub(crate) fn translate_linked(
             let ms_t = ms.translated()?;
             let ms_used = ms_t.used.clone();
             let ms_reads_typed = ms_t.reads_typed_buffer;
-            let mesh = ms.with_translation(Translated {
-                host: ms_host,
-                used: ms_used,
-                reads_typed_buffer: ms_reads_typed,
-            });
+            let mesh = ms.with_translation(Translated::new(
+                ms_host,
+                ms_used,
+                ms_reads_typed,
+                None,
+            ));
             let pixel = match (ps, ps_host) {
                 (Some(p), Some(host)) => {
                     let pt = p.translated()?;
-                    Some(p.with_translation(Translated {
+                    Some(p.with_translation(Translated::new(
                         host,
-                        used: pt.used.clone(),
-                        reads_typed_buffer: pt.reads_typed_buffer,
-                    }))
+                        pt.used.clone(),
+                        pt.reads_typed_buffer,
+                        None,
+                    )))
                 }
                 _ => None,
             };
@@ -1876,6 +1949,17 @@ mod tests {
         put(&mut stream, 0x1e0, 10 | 2 << 32);
         // SAFETY: as above.
         assert_ne!(unsafe { Prebuild::graphics(&stream) }.key(), title.host.key);
+    }
+
+    #[test]
+    fn shed_dxil_switch_defaults_on_and_accepts_opt_out() {
+        assert!(shed_dxil_enabled_from(None));
+        assert!(shed_dxil_enabled_from(Some("1")));
+        assert!(shed_dxil_enabled_from(Some("on")));
+        assert!(!shed_dxil_enabled_from(Some("0")));
+        assert!(!shed_dxil_enabled_from(Some(" off ")));
+        assert!(!shed_dxil_enabled_from(Some("FALSE")));
+        assert!(!shed_dxil_enabled_from(Some("no")));
     }
 }
 

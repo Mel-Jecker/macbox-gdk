@@ -145,15 +145,36 @@ fn key(translator: &str, encoding: &[u8], limit: u32, wave32: bool) -> [u8; 32] 
     *h.finalize().as_bytes()
 }
 
-/// Whether translations put 64-bit image atomics under locks: under Wine,
-/// whose D3DMetal claims the atomics and leaves the texels untouched.
-/// `MACBOX_ATOMIC_LOCKS=0` or `1` overrides.
+/// Whether translations put 64-bit image atomics under locks: under Wine
+/// with D3DMetal (which claims the atomics and leaves texels untouched) and
+/// on Apple7/8 Metal GPUs that lack native `RG32_UINT`/`RG32_SINT` texture
+/// atomics. On Apple9+ (M3/M4/M5) native Metal (`gpu_family >= 1009`),
+/// hardware 64-bit `RG32` texture atomics are used directly unless
+/// `MACBOX_ATOMIC_LOCKS=1` overrides.
+fn atomic_locks_for(
+    var: Option<&str>,
+    under_wine: bool,
+    metal_on: bool,
+    rg32_atomic: bool,
+) -> bool {
+    match var {
+        Some("0") => false,
+        Some("1") => true,
+        _ => under_wine && !(metal_on && rg32_atomic),
+    }
+}
+
 fn atomic_locks() -> bool {
     static LOCKS: OnceLock<bool> = OnceLock::new();
-    *LOCKS.get_or_init(|| match std::env::var("MACBOX_ATOMIC_LOCKS").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => under_wine(),
+    *LOCKS.get_or_init(|| {
+        let var = std::env::var("MACBOX_ATOMIC_LOCKS").ok();
+        let metal_on = crate::metal::on();
+        let rg32_atomic = metal_on && crate::metal::supports_rg32_shader_atomic();
+        let locks = atomic_locks_for(var.as_deref(), under_wine(), metal_on, rg32_atomic);
+        if metal_on && rg32_atomic && !locks {
+            tracing::info!("Apple9+ native Metal: using hardware 64-bit RG32 texture atomics (atomic_locks=false)");
+        }
+        locks
     })
 }
 
@@ -854,6 +875,17 @@ pub(crate) fn host_shader_with(
     container: &[u8],
     options: gdk_shader::emit::Options,
 ) -> (Result<HostShader, String>, bool) {
+    let (res, hit, _) = host_shader_with_path(container, options);
+    (res, hit)
+}
+
+/// [`host_shader_with`] that also returns the on-disk cache entry path when the
+/// translation is persisted in the shader cache, allowing [`crate::pipeline`]
+/// to shed in-memory DXIL bytecode after pipeline creation and reload on demand.
+pub(crate) fn host_shader_with_path(
+    container: &[u8],
+    options: gdk_shader::emit::Options,
+) -> (Result<HostShader, String>, bool, Option<PathBuf>) {
     let mut options = options;
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
@@ -876,9 +908,18 @@ pub(crate) fn host_shader_with(
     };
     let build = translation_build(options);
     match CACHE.get() {
-        Some(cache) => cached(cache, build, container, translate),
-        None => (translate(container), false),
+        Some(cache) => cached_with_path(cache, build, container, translate),
+        None => (translate(container), false, None),
     }
+}
+
+/// Reloads only the translated DXIL bytecode from a persisted shader-cache entry
+/// after [`crate::pipeline::Translated::shed_dxil`] released it from RAM.
+#[cfg(any(windows, test))]
+pub(crate) fn reload_cached_dxil(path: &std::path::Path) -> Option<Vec<u8>> {
+    let bytes = crate::read_file(path).ok()?;
+    let decoded = decode(&bytes)?;
+    decoded.ok().map(|h| h.dxil)
 }
 
 /// Linked translation of a mesh shader and optional paired pixel shader,
@@ -1042,12 +1083,23 @@ fn hw_rt_shader_build_key(build: &[u8; 32], container: &[u8]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+#[cfg(test)]
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> (Result<HostShader, String>, bool) {
+    let (res, hit, _) = cached_with_path(cache, build, container, translate);
+    (res, hit)
+}
+
+fn cached_with_path(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> (Result<HostShader, String>, bool, Option<PathBuf>) {
     let eff_build = hw_rt_shader_build_key(build, container);
     let input = [&eff_build[..], container].concat();
     let converter = Translate {
@@ -1073,7 +1125,7 @@ fn cached(
         if let Some(shader) = made() {
             MISSES.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader translated and cached");
-            return (shader, false);
+            return (shader, false, Some(path));
         }
         if let Some(shader) = crate::read_file(&path).ok().and_then(|b| decode(&b)) {
             let hit = !converter.ran.load(Ordering::Relaxed);
@@ -1084,7 +1136,7 @@ fn cached(
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader {what}");
-            return (shader, hit);
+            return (shader, hit, Some(path));
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
         let _ = std::fs::remove_file(&path);
@@ -1094,6 +1146,7 @@ fn cached(
     (
         made().unwrap_or_else(|| (converter.translate)(container)),
         false,
+        None,
     )
 }
 
@@ -1754,6 +1807,13 @@ mod tests {
         assert_eq!(cached(&cache, &build, b"other", fail), refused);
         assert_eq!(cached(&cache, &build, b"other", fail), (refused.0, true));
         assert_eq!(fails.load(Ordering::Relaxed), 1);
+
+        // `cached_with_path` returns the persisted path and `reload_cached_dxil` recovers the DXIL.
+        let (res, hit, path) = cached_with_path(&cache, &build, container, translate);
+        let expected = res.unwrap();
+        assert!(hit);
+        let reloaded = reload_cached_dxil(&path.expect("cached entry path")).expect("reload dxil");
+        assert_eq!(reloaded, expected.dxil);
     }
 
     /// A translation whose entry cannot be written (the cache folder is
@@ -1871,5 +1931,22 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 1));
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], None, 0));
+    }
+
+    #[test]
+    fn atomic_locks_uses_native_rg32_on_apple9_metal() {
+        // Apple9+ native Metal uses hardware 64-bit RG32 texture atomics by default.
+        assert!(!atomic_locks_for(None, true, true, true));
+        // Apple7/8 native Metal lacks RG32 ShaderAtomic and keeps software locks.
+        assert!(atomic_locks_for(None, true, true, false));
+        // D3DMetal under Wine keeps software locks.
+        assert!(atomic_locks_for(None, true, false, true));
+        assert!(atomic_locks_for(None, true, false, false));
+        // Native Windows D3D12 keeps locks off.
+        assert!(!atomic_locks_for(None, false, false, false));
+        // Explicit MACBOX_ATOMIC_LOCKS overrides always win.
+        assert!(atomic_locks_for(Some("1"), true, true, true));
+        assert!(!atomic_locks_for(Some("0"), true, true, false));
+        assert!(!atomic_locks_for(Some("0"), true, false, false));
     }
 }

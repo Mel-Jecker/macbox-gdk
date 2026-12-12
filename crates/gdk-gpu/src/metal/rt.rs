@@ -850,4 +850,117 @@ mod tests {
         m.release(tbuf.handle);
         m.release(vbuf.handle);
     }
+
+    #[test]
+    fn direct_msl_rayquery_opaque_and_candidate_run_on_hardware() {
+        let m = crate::metal::metal().expect("Metal backend must be initialized");
+        assert!(m.supports_raytracing());
+
+        // Single triangle in XY plane at z = 2.0 covering (0, 0).
+        let verts: [[f32; 3]; 3] = [[-1.0, -1.0, 2.0], [3.0, -1.0, 2.0], [-1.0, 3.0, 2.0]];
+        let vbuf = m.new_buffer(64).expect("vertex buffer");
+        // SAFETY: `verts` is POD `f32` data fitting inside the 64-byte shared buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                verts.as_ptr().cast::<u8>(),
+                vbuf.cpu as *mut u8,
+                std::mem::size_of_val(&verts),
+            );
+        }
+        let geom = RtGeomDesc {
+            vertex_buf: vbuf.handle,
+            vertex_offset: 0,
+            vertex_stride: 12,
+            vertex_count: 3,
+            opaque: 1,
+            ..Default::default()
+        };
+        let blas = m.rt_build_blas(&[geom], true, false).expect("blas");
+
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        const TEST_USER_ID: u32 = 0x54321;
+        const TEST_CONTRIB: u32 = 0x12345;
+        let inst = MetalInstanceDesc::from_d3d12_row_major(identity, 0xFF, 0, 0, TEST_USER_ID);
+        let ibuf = m.new_buffer(128).expect("instance buffer");
+        // SAFETY: `inst` is a 68-byte repr(C) struct fitting inside the 128-byte buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&raw const inst).cast::<u8>(),
+                ibuf.cpu as *mut u8,
+                std::mem::size_of::<MetalInstanceDesc>(),
+            );
+        }
+        let tlas = m
+            .rt_build_tlas(ibuf.handle, 0, 1, &[blas.handle], &[TEST_CONTRIB], true, false)
+            .expect("tlas");
+
+        let out_buf = m.new_buffer(64).expect("output buffer");
+        let heap = m.new_buffer(64).expect("descriptor heap");
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Entry {
+            gpu: u64,
+            view: u64,
+            metadata: u64,
+        }
+        let entries = [
+            Entry { gpu: tlas.header_gpu_va, view: 0, metadata: 0 },
+            Entry { gpu: out_buf.gpu, view: 0, metadata: 64 },
+        ];
+        // SAFETY: `entries` is 48 bytes fitting inside the 64-byte heap buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                entries.as_ptr().cast::<u8>(),
+                heap.cpu as *mut u8,
+                std::mem::size_of_val(&entries),
+            );
+        }
+
+        for candidate_loop in [false, true] {
+            // SAFETY: zero output buffer before each GPU dispatch.
+            unsafe { std::ptr::write_bytes(out_buf.cpu as *mut u8, 0, 64) };
+            let msl = gdk_shader::emit::synthetic_rayquery_msl_for_test(candidate_loop)
+                .expect("direct MSL rayquery emit");
+            let pipe = m
+                .compute_pipeline_msl(&msl, [2, 1, 1])
+                .expect("direct MSL rayquery pipeline compile");
+            let mut s = crate::metal::Stream::default();
+            s.dispatch(pipe.handle, [2, 1, 1], (heap.handle, 0), &[], [1, 1, 1]);
+            let serial = m.submit(&mut s).expect("submit");
+            m.wait(serial, std::time::Duration::from_secs(5));
+            // SAFETY: GPU completed; `out_buf.cpu` holds 8 u32s (2 threads x 4 dwords).
+            let words = unsafe { std::slice::from_raw_parts(out_buf.cpu as *const u32, 8) };
+            let hit0 = words[0];
+            let t0 = f32::from_bits(words[1]);
+            let contrib0 = words[2];
+            let uid0 = words[3];
+            let hit1 = words[4];
+            let t1 = f32::from_bits(words[5]);
+            assert_eq!(hit0, 1, "candidate_loop={candidate_loop}: ray 0 must hit");
+            assert!(
+                (t0 - 2.0).abs() < 1e-3,
+                "candidate_loop={candidate_loop}: expected t=2.0, got {t0}"
+            );
+            assert_eq!(contrib0, TEST_CONTRIB, "candidate_loop={candidate_loop}: contrib mismatch");
+            assert_eq!(uid0, TEST_USER_ID, "candidate_loop={candidate_loop}: user_id mismatch");
+            assert_eq!(hit1, 0, "candidate_loop={candidate_loop}: ray 1 must miss");
+            assert!(
+                (t1 + 1.0).abs() < 1e-3,
+                "candidate_loop={candidate_loop}: miss expected -1.0, got {t1}"
+            );
+            m.release(pipe.handle);
+        }
+
+        m.release(heap.handle);
+        m.release(out_buf.handle);
+        m.release(tlas.header_handle);
+        m.release(tlas.handle);
+        m.release(blas.handle);
+        m.release(ibuf.handle);
+        m.release(vbuf.handle);
+    }
 }

@@ -590,7 +590,11 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| {
+                        #[cfg(windows)]
+                        let _ = gdk_gpu::demote_current_thread_qos();
+                        work(scheduler);
+                    })
                     .is_ok()
             })
             .count();

@@ -414,6 +414,14 @@ pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
     metal::bridge::promote_current_thread_qos(realtime)
 }
 
+/// Demotes a background macOS worker thread to `QOS_CLASS_UTILITY` via the
+/// Metal Unix bridge so Apple Silicon steers streaming/compile bursts onto
+/// efficiency cores instead of starving gameplay and GPU submission on P-cores.
+#[cfg(windows)]
+pub fn demote_current_thread_qos() -> (bool, i32, i64, i64) {
+    metal::bridge::demote_current_thread_qos()
+}
+
 /// Unblocks Metal shared events and ends residency before process exit so
 /// macOS never wedges `AGXDeviceUserClient` teardown (no-op when Metal was
 /// never initialized or on non-Windows targets).

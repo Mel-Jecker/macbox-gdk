@@ -264,6 +264,8 @@
 
 mod bitcode;
 pub use bitcode::msl::stats as direct_msl_stats;
+#[doc(hidden)]
+pub use bitcode::msl::synthetic_rayquery_msl_for_test;
 #[cfg(test)]
 mod census_tests;
 #[cfg(all(test, windows))]

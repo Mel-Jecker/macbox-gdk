@@ -74,7 +74,7 @@ if [ "$MACBOX_GPU" = metal ]; then
     # leaving shaders with stale/black textures and repeating frames.
     d MACBOX_UNIX_WATCH 0
     d MACBOX_METAL_RETINA 0
-    d MACBOX_METAL_RT_COMPRESS 0
+    d MACBOX_METAL_RT_COMPRESS 1
     d MACBOX_METAL_AMORTIZE_VIEW_PRUNE 1
     d MACBOX_METAL_CLEAN_VERIFY 1
     export WINEDLLPATH="$BRIDGE${WINEDLLPATH:+:$WINEDLLPATH}"
@@ -86,6 +86,7 @@ fi
 # RT hardware made an intro scene's compute ~3.4x slower (83 ms vs 24 ms a
 # frame; 47 ms GPU with HW_RT_ALL=0 vs 40 ms off), where M4 measured a small gain.
 HOST_RAM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+HOST_PCORES="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo 0)"
 if [ "$MACBOX_GPU" = metal ] && [ "${HOST_RAM_BYTES:-0}" -gt 0 ] 2>/dev/null; then
     if [ "$HOST_RAM_BYTES" -le 19327352832 ]; then
         d MACBOX_METAL_MAX_TEX_DIM 128
@@ -99,6 +100,18 @@ if [ "$MACBOX_GPU" = metal ] && [ "${HOST_RAM_BYTES:-0}" -gt 0 ] 2>/dev/null; th
         d MACBOX_SPLIT_WRAPS_MB 32
         d MACBOX_DSTORAGE_WORKERS 3
         d MACBOX_PIPELINE_WORKERS 3
+    elif [ "${HOST_PCORES:-0}" -gt 0 ] 2>/dev/null; then
+        # Scale streaming and shader-compile pools to Apple Silicon P-core
+        # count (e.g. 4P+6E M4 -> 4 workers; 8-12P M4 Pro/Max -> 8-10 workers)
+        # so bursts saturate P-cores on Pro/Max without starving 4-P-core M4.
+        DS_W="$HOST_PCORES"
+        [ "$DS_W" -lt 4 ] && DS_W=4
+        [ "$DS_W" -gt 8 ] && DS_W=8
+        PL_W="$HOST_PCORES"
+        [ "$PL_W" -lt 4 ] && PL_W=4
+        [ "$PL_W" -gt 10 ] && PL_W=10
+        d MACBOX_DSTORAGE_WORKERS "$DS_W"
+        d MACBOX_PIPELINE_WORKERS "$PL_W"
     fi
 fi
 if [ "$MACBOX_GPU" = metal ]; then

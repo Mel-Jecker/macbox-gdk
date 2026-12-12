@@ -220,7 +220,7 @@ apply_preset() {
             CONSOLE="series-s"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1280x720"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
-            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "128"
             preset_val ENV_FG MACBOX_METALFX_FG "0"
@@ -241,7 +241,7 @@ apply_preset() {
             CONSOLE="series-s"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1280x720"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
-            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "256"
             preset_val ENV_FG MACBOX_METALFX_FG "1"
@@ -257,7 +257,7 @@ apply_preset() {
             CONSOLE="series-s"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1600x900"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
-            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "0"
             preset_val ENV_FG MACBOX_METALFX_FG "1"
@@ -268,7 +268,7 @@ apply_preset() {
             CONSOLE="series-x"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1920x1080"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
-            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "0"
             preset_val ENV_FG MACBOX_METALFX_FG "1"
@@ -283,7 +283,7 @@ apply_preset() {
             CONSOLE="series-s"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1280x720"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
-            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "256"
             preset_val ENV_FG MACBOX_METALFX_FG "0"
@@ -299,13 +299,24 @@ apply_preset() {
 }
 
 DETECTED_GIB=0
+DETECTED_CHIP=""
 detect_preset() {
     MEM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
     DETECTED_GIB=$((MEM_BYTES / 1073741824))
+    DETECTED_CHIP="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
+    IS_HIGH_TIER=0
+    case "$DETECTED_CHIP" in
+        *Pro*|*Max*|*Ultra*) IS_HIGH_TIER=1 ;;
+    esac
     if [ "$DETECTED_GIB" -gt 0 ] && [ "$DETECTED_GIB" -le 18 ]; then
         PRESET="low-ram"
     elif [ "$DETECTED_GIB" -gt 0 ] && [ "$DETECTED_GIB" -le 28 ]; then
         PRESET="balanced"
+    elif [ -n "$DETECTED_CHIP" ] && [ "$IS_HIGH_TIER" -eq 0 ]; then
+        # Base-tier Apple Silicon (e.g. 32 GiB M4: 10 GPU cores, 120 GB/s, 4P+6E)
+        # has plenty of RAM for full textures but far less GPU/memory bandwidth
+        # than Pro/Max/Ultra; pick 'high' (Series S) instead of 'quality' (Series X).
+        PRESET="high"
     else
         PRESET="quality"
     fi
@@ -515,7 +526,11 @@ if [ "$DRY_RUN" -eq 0 ] && [ -f "$TARGET_EXE" ]; then
 fi
 
 if [ "$AUTO_PRESET" -eq 1 ]; then
-    echo "macbox: detected ${DETECTED_GIB} GiB Mac -> auto preset '$PRESET' (override with --preset low-ram|balanced|high|quality|bench)"
+    if [ -n "$DETECTED_CHIP" ]; then
+        echo "macbox: detected ${DETECTED_CHIP} (${DETECTED_GIB} GiB) -> auto preset '$PRESET' (override with --preset low-ram|balanced|high|quality|bench)"
+    else
+        echo "macbox: detected ${DETECTED_GIB} GiB Mac -> auto preset '$PRESET' (override with --preset low-ram|balanced|high|quality|bench)"
+    fi
 else
     echo "macbox: using preset '$PRESET'"
 fi

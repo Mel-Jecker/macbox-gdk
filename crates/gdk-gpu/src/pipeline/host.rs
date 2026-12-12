@@ -426,7 +426,11 @@ pub(crate) fn retranslated(stages: &[(&'static str, &[u8])]) -> Vec<(Result<Vec<
     let find = |stage| shaders.iter().find(|s| s.stage == stage);
     // The same test and the same call as in `HostPipeline::new`.
     let linked = find("mesh").filter(|_| super::link_mesh_outputs()).and_then(|ms| {
-        let bytes = gdk_shader::emit::mesh_outputs(&ms.translated()?.host.dxil)?.bytes();
+        let bytes = ms
+            .translated()?
+            .dxil_bytes()
+            .and_then(|b| gdk_shader::emit::mesh_outputs(&b))?
+            .bytes();
         if bytes <= super::link_mesh_over() {
             return None;
         }
@@ -440,7 +444,11 @@ pub(crate) fn retranslated(stages: &[(&'static str, &[u8])]) -> Vec<(Result<Vec<
                 (Some((_, Some(ps))), "pixel") => Some(ps),
                 _ => None,
             };
-            let dxil = alone.unwrap_or(s).translated().map(|t| t.host.dxil.clone());
+            let dxil = alone
+                .unwrap_or(s)
+                .translated()
+                .and_then(|t| t.dxil_bytes())
+                .map(|b| b.to_vec());
             (
                 dxil.ok_or_else(|| "it does not translate (the log says why)".to_owned()),
                 alone.is_some(),
@@ -505,7 +513,11 @@ impl HostPipeline {
         // limit are re-translated together with their paired pixel shader,
         // pruning outputs the pixel shader never reads.
         let linked = mesh.filter(|_| super::link_mesh_outputs()).and_then(|ms| {
-            let bytes = gdk_shader::emit::mesh_outputs(&ms.translated()?.host.dxil)?.bytes();
+            let bytes = ms
+                .translated()?
+                .dxil_bytes()
+                .and_then(|b| gdk_shader::emit::mesh_outputs(&b))?
+                .bytes();
             if bytes <= super::link_mesh_over() {
                 return None;
             }
@@ -521,9 +533,12 @@ impl HostPipeline {
             }
             None => stages,
         };
+        let dxils: Vec<Arc<[u8]>> = stages
+            .iter()
+            .map(|(s, _)| s.translated()?.dxil_bytes())
+            .collect::<Option<_>>()?;
         if super::refuse_over_limit_mesh()
-            && let Some((ms, _)) = stages.iter().find(|(_, v)| *v == D3D12_SHADER_VISIBILITY_MESH)
-            && let Some(t) = ms.translated()
+            && let Some(idx) = stages.iter().position(|(_, v)| *v == D3D12_SHADER_VISIBILITY_MESH)
             // The larger of the packed count and the aligned layout: shaders
             // the packed count puts under the limit (34,816 bytes aligned,
             //) still hang the queue.
@@ -533,9 +548,9 @@ impl HostPipeline {
             // the rows were ordered by: the aligned layout above models the
             // clip distances differently and would refuse pairs that fit
             // and draw.
-            && let Some(bytes) = gdk_shader::emit::mesh_outputs(&t.host.dxil)
+            && let Some(bytes) = gdk_shader::emit::mesh_outputs(&dxils[idx])
                 .map(|o| if super::merge_mesh_rows() != 0 { o.metal_bytes() } else { o.bytes() })
-                .max(metal_mesh_bytes(&t.host.dxil).filter(|_| super::merge_mesh_rows() == 0))
+                .max(metal_mesh_bytes(&dxils[idx]).filter(|_| super::merge_mesh_rows() == 0))
             && bytes > gdk_shader::emit::METAL_MESH_OUTPUT_BYTES
         {
             tracing::warn!(
@@ -551,11 +566,8 @@ impl HostPipeline {
         }
         let host = host()?;
         // `SFI0`: 64-bit atomics on typed resources and on heap resources.
-        let atomics64 = stages.iter().any(|(s, _)| {
-            let Some(t) = s.translated() else {
-                return false;
-            };
-            gdk_shader::Container::parse(&t.host.dxil)
+        let atomics64 = dxils.iter().any(|dxil| {
+            gdk_shader::Container::parse(dxil)
                 .ok()
                 .and_then(|c| {
                     c.part(gdk_shader::FourCC::SFI0)?
@@ -612,13 +624,20 @@ impl HostPipeline {
             }
         };
         let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
+            dxils.get(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                |b| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: b.as_ptr().cast(),
+                    BytecodeLength: b.len(),
                 },
             )
+        };
+        let shed = || {
+            for (s, _) in &stages {
+                if let Some(t) = s.translated() {
+                    t.shed_dxil();
+                }
+            }
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -645,6 +664,7 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            shed();
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -665,8 +685,8 @@ impl HostPipeline {
         let depth_with_bounds = g.depth_with_bounds(host);
         // A pixel shader reading non-provoking vertex values  takes
         // them from a geometry shader made for the vertex shader.
-        let ps = stages.get(1).and_then(|(s, _)| s.translated());
-        let deltas = ps.is_some_and(|ps| gdk_shader::emit::needs_vertex_deltas(&ps.host.dxil));
+        let ps_dxil = dxils.get(1);
+        let deltas = ps_dxil.is_some_and(|ps| gdk_shader::emit::needs_vertex_deltas(ps));
         if mesh.is_some() && deltas {
             return refuse("non-provoking vertex values in a mesh pipeline", shaders);
         }
@@ -723,6 +743,7 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            shed();
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -741,8 +762,8 @@ impl HostPipeline {
         // each rectangle's fourth corner (else rectangles are expanded on
         // the CPU from vertex inputs, see `draw`). Triangles whose pixel
         // shader reads non-provoking vertex values: one that adds them.
-        let vs = stages.first().and_then(|(s, _)| s.translated());
-        let gs = match (g.topology.0, vs, ps) {
+        let vs_dxil = dxils.first();
+        let gs = match (g.topology.0, vs_dxil, ps_dxil) {
             (RECTANGLES, ..) if deltas => {
                 return refuse("non-provoking vertex values in a rectangle list", shaders);
             }
@@ -750,7 +771,7 @@ impl HostPipeline {
                 if host_topology(g) != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE {
                     return refuse("non-provoking vertex values of points or lines", shaders);
                 }
-                match gdk_shader::emit::vertex_delta_gs(&vs.host.dxil, &ps.host.dxil) {
+                match gdk_shader::emit::vertex_delta_gs(vs, ps) {
                     Ok(gs) => gs,
                     Err(e) => {
                         tracing::warn!(error = %e, ?shaders, "no vertex value geometry shader");
@@ -758,7 +779,7 @@ impl HostPipeline {
                     }
                 }
             }
-            (RECTANGLES, Some(vs), _) => match gdk_shader::emit::rectangle_gs(&vs.host.dxil) {
+            (RECTANGLES, Some(vs), _) => match gdk_shader::emit::rectangle_gs(vs) {
                 Ok(gs) => gs,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "no rectangle geometry shader");
@@ -849,6 +870,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
+        shed();
         Some(HostPipeline {
             compute: false,
             mesh: false,

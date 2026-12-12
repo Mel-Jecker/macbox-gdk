@@ -63,7 +63,9 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-lto = "thin"
+# Whole-program Fat LTO so cross-crate hot paths (`gdk-hle` <-> `gdk-gpu` <->
+# `gdk-formats` <-> `gdk-shader`) inline across crate boundaries.
+lto = "fat"
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p gdk-run --features diagnostics`),

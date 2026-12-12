@@ -117,6 +117,8 @@ static NTSTATUS submit(void *p)
         NSMutableArray *cb_retain = nil;
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0}, err_cenc_used = 0;
+        u64 cur_cargs_off = 0, cur_cargs_len = 0;
+        u64 cur_rargs_off[4] = {0, 0, 0, 0}, cur_rargs_len[4] = {0, 0, 0, 0};
         MTLPixelFormat packed_color_target = MTLPixelFormatInvalid;
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
@@ -288,8 +290,27 @@ static NTSTATUS submit(void *p)
             } \
         } while (0)
         struct metal_barrier_batch rbar_clean = {0};
-#define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; if (compute) err_cenc_used = 1; } while (0)
-#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
+#define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; cur_cargs_len = 0; if (compute) err_cenc_used = 1; } while (0)
+#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); memset(cur_rargs_len, 0, sizeof(cur_rargs_len)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
+#define BIND_COMPUTE_ARGS(src_ptr, arg_len) do { \
+    const void *_ap = (const void *)(uintptr_t)(src_ptr); \
+    u64 _al = (arg_len); \
+    if (_al) { \
+        if (cur_ctlab && tlab_ptr && cur_cargs_len == _al && memcmp(tlab_ptr + cur_cargs_off, _ap, _al) == 0) { \
+            /* Identical root arguments already bound at buffer index 2. */ \
+        } else if (tlab_ptr && tlab_used + _al <= tlab_cap) { \
+            u64 _toff = tlab_used; \
+            memcpy(tlab_ptr + _toff, _ap, _al); \
+            tlab_used += (_al + 15) & ~15ull; \
+            if (!cur_ctlab) { fn_c_buf(compute, sel_c_buf, tlab, (NSUInteger)_toff, 2); cur_ctlab = 1; } \
+            else fn_c_boff(compute, sel_c_boff, (NSUInteger)_toff, 2); \
+            cur_cargs_off = _toff; cur_cargs_len = _al; \
+        } else { \
+            fn_c_bytes(compute, sel_c_bytes, _ap, (NSUInteger)_al, 2); \
+            cur_ctlab = 0; cur_cargs_len = 0; \
+        } \
+    } \
+} while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rbar_clean.count = 0; compute_dirty = 0; typed_read_inval_pending = 0; buf_wrote_since_tex_bar = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
 #define FLUSH_TYPED_READ_INVAL(hdr) do { \
             if (__builtin_expect(typed_read_inval_pending, 0) && compute \
@@ -593,16 +614,7 @@ static NTSTATUS submit(void *p)
                         err_cenc_used = 1;
                         if (o[9] && cur_ch0 != o[9]) { fn_c_buf(compute, sel_c_buf, OBJ(o[9]), 0, 0); cur_ch0 = o[9]; }
                         if (o[10] && cur_ch1 != o[10]) { fn_c_buf(compute, sel_c_buf, OBJ(o[10]), 0, 1); cur_ch1 = o[10]; }
-                        if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
-                            u64 toff = tlab_used;
-                            memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[11], o[12]);
-                            tlab_used += (o[12] + 15) & ~15ull;
-                            if (!cur_ctlab) { fn_c_buf(compute, sel_c_buf, tlab, (NSUInteger)toff, 2); cur_ctlab = 1; }
-                            else fn_c_boff(compute, sel_c_boff, (NSUInteger)toff, 2);
-                        } else if (o[12]) {
-                            fn_c_bytes(compute, sel_c_bytes, (const void *)(uintptr_t)o[11], (NSUInteger)o[12], 2);
-                            cur_ctlab = 0;
-                        }
+                        BIND_COMPUTE_ARGS(o[11], o[12]);
                         fn_c_idisp(compute, sel_c_idisp, OBJ(o[1]), (NSUInteger)o[2], MTLSizeMake(o[13], o[14], o[15]));
                         GPROF_TAG(1);
                         GPROF_CPIPE(o[8]);
@@ -731,16 +743,7 @@ static NTSTATUS submit(void *p)
                     err_cenc_used = 1;
                     if (o[9] && cur_ch0 != o[9]) { fn_c_buf(compute, sel_c_buf, OBJ(o[9]), 0, 0); cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { fn_c_buf(compute, sel_c_buf, OBJ(o[10]), 0, 1); cur_ch1 = o[10]; }
-                    if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
-                        u64 toff = tlab_used;
-                        memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[11], o[12]);
-                        tlab_used += (o[12] + 15) & ~15ull;
-                        if (!cur_ctlab) { fn_c_buf(compute, sel_c_buf, tlab, (NSUInteger)toff, 2); cur_ctlab = 1; }
-                        else fn_c_boff(compute, sel_c_boff, (NSUInteger)toff, 2);
-                    } else if (o[12]) {
-                        fn_c_bytes(compute, sel_c_bytes, (const void *)(uintptr_t)o[11], (NSUInteger)o[12], 2);
-                        cur_ctlab = 0;
-                    }
+                    BIND_COMPUTE_ARGS(o[11], o[12]);
                     MTLSize tg = MTLSizeMake(o[13], o[14], o[15]);
                     for (u64 r = 0; r < records; r++)
                         fn_c_idisp(compute, sel_c_idisp, scratch, (NSUInteger)(off + 20 * r), tg);
@@ -846,16 +849,7 @@ static NTSTATUS submit(void *p)
                 err_cenc_used = 1;
                 if (o[1] && cur_ch0 != o[1]) { fn_c_buf(compute, sel_c_buf, OBJ(o[1]), 0, 0); cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { fn_c_buf(compute, sel_c_buf, OBJ(o[2]), 0, 1); cur_ch1 = o[2]; }
-                if (tlab_ptr && o[4] && tlab_used + o[4] <= tlab_cap) {
-                    u64 toff = tlab_used;
-                    memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[3], o[4]);
-                    tlab_used += (o[4] + 15) & ~15ull;
-                    if (!cur_ctlab) { fn_c_buf(compute, sel_c_buf, tlab, (NSUInteger)toff, 2); cur_ctlab = 1; }
-                    else fn_c_boff(compute, sel_c_boff, (NSUInteger)toff, 2);
-                } else if (o[4]) {
-                    fn_c_bytes(compute, sel_c_bytes, (const void *)(uintptr_t)o[3], (NSUInteger)o[4], 2);
-                    cur_ctlab = 0;
-                }
+                BIND_COMPUTE_ARGS(o[3], o[4]);
                 fn_c_disp(compute, sel_c_disp, MTLSizeMake(o[5], o[6], o[7]), MTLSizeMake(o[8], o[9], o[10]));
                 GPROF_TAG(1);
                 GPROF_CPIPE(o[0]);
@@ -881,8 +875,8 @@ static NTSTATUS submit(void *p)
                 // transitions inside compute encoders, and prefer per-resource
                 // `memoryBarrierWithResources:count:` when concrete handles are
                 // supplied so unrelated concurrent waves keep overlapping.
-                u64 n_res = (res_barrier && len > 1 && len <= 9) ? (len - 1) : 0;
-                __unsafe_unretained id<MTLResource> bres[8];
+                u64 n_res = (res_barrier && len > 1 && len <= 33) ? (len - 1) : 0;
+                __unsafe_unretained id<MTLResource> bres[32];
                 if (n_res) {
                     for (u64 ri = 0; ri < n_res; ri++) {
                         __unsafe_unretained id obj = OBJ(o[ri]);
@@ -977,7 +971,7 @@ static NTSTATUS submit(void *p)
                             while (at + len < a->words) {
                                 u64 nh = w[at + len], nl = (nh >> 16) & 0xffff;
                                 if ((nh & 0xffff) != K_BARRIER || !nl ||
-                                    nl > 9 || nl > a->words - (at + len)) break;
+                                    nl > 33 || nl > a->words - (at + len)) break;
                                 if (nh & K_BARRIER_TYPED_TEX) break;
                                 if (!(nh & K_BARRIER_NO_COMPUTE)) {
                                     int nwanted = (nh & K_BARRIER_SCOPE_TEX_ONLY) ? 2
@@ -1607,49 +1601,59 @@ static NTSTATUS submit(void *p)
                 break;
             case K_ARGS: {
                 if (len != 6 || !render) { ok = 0; break; }
+                u64 stage = o[0];
+                if (stage >= 4) { ok = 0; break; }
                 const void *bytes = (const void *)(uintptr_t)o[1];
-                int use_tlab = (tlab_ptr && o[2] && tlab_used + o[2] <= tlab_cap);
+                int same_args = (o[2] && cur_rtlab[stage] && tlab_ptr && cur_rargs_len[stage] == o[2]
+                    && memcmp(tlab_ptr + cur_rargs_off[stage], bytes, o[2]) == 0);
+                int use_tlab = (!same_args && tlab_ptr && o[2] && tlab_used + o[2] <= tlab_cap);
                 u64 toff = 0;
                 if (use_tlab) {
                     toff = tlab_used;
                     memcpy(tlab_ptr + toff, bytes, o[2]);
                     tlab_used += (o[2] + 15) & ~15ull;
                 }
-                switch (o[0]) {
+                switch (stage) {
                 case 0:
                     if (o[3] && cur_rh[0][0] != o[3]) { fn_r_vbuf(render, sel_r_vbuf, OBJ(o[3]), 0, 0); cur_rh[0][0] = o[3]; }
                     if (o[4] && cur_rh[0][1] != o[4]) { fn_r_vbuf(render, sel_r_vbuf, OBJ(o[4]), 0, 1); cur_rh[0][1] = o[4]; }
-                    if (use_tlab) {
+                    if (same_args) {
+                    } else if (use_tlab) {
                         if (!cur_rtlab[0]) { fn_r_vbuf(render, sel_r_vbuf, tlab, (NSUInteger)toff, 2); cur_rtlab[0] = 1; }
                         else fn_r_vboff(render, sel_r_vboff, toff, 2);
-                    } else if (o[2]) { [render setVertexBytes:bytes length:o[2] atIndex:2]; cur_rtlab[0] = 0; }
+                        cur_rargs_off[0] = toff; cur_rargs_len[0] = o[2];
+                    } else if (o[2]) { [render setVertexBytes:bytes length:o[2] atIndex:2]; cur_rtlab[0] = 0; cur_rargs_len[0] = 0; }
                     break;
                 case 1:
                     if (o[3] && cur_rh[1][0] != o[3]) { fn_r_fbuf(render, sel_r_fbuf, OBJ(o[3]), 0, 0); cur_rh[1][0] = o[3]; }
                     if (o[4] && cur_rh[1][1] != o[4]) { fn_r_fbuf(render, sel_r_fbuf, OBJ(o[4]), 0, 1); cur_rh[1][1] = o[4]; }
-                    if (use_tlab) {
+                    if (same_args) {
+                    } else if (use_tlab) {
                         if (!cur_rtlab[1]) { fn_r_fbuf(render, sel_r_fbuf, tlab, (NSUInteger)toff, 2); cur_rtlab[1] = 1; }
                         else fn_r_fboff(render, sel_r_fboff, toff, 2);
-                    } else if (o[2]) { [render setFragmentBytes:bytes length:o[2] atIndex:2]; cur_rtlab[1] = 0; }
+                        cur_rargs_off[1] = toff; cur_rargs_len[1] = o[2];
+                    } else if (o[2]) { [render setFragmentBytes:bytes length:o[2] atIndex:2]; cur_rtlab[1] = 0; cur_rargs_len[1] = 0; }
                     break;
                 case 2:
                     if (o[3] && cur_rh[2][0] != o[3]) { fn_r_mbuf(render, sel_r_mbuf, OBJ(o[3]), 0, 0); cur_rh[2][0] = o[3]; }
                     if (o[4] && cur_rh[2][1] != o[4]) { fn_r_mbuf(render, sel_r_mbuf, OBJ(o[4]), 0, 1); cur_rh[2][1] = o[4]; }
-                    if (use_tlab) {
+                    if (same_args) {
+                    } else if (use_tlab) {
                         if (!cur_rtlab[2]) { fn_r_mbuf(render, sel_r_mbuf, tlab, (NSUInteger)toff, 2); cur_rtlab[2] = 1; }
                         else fn_r_mboff(render, sel_r_mboff, toff, 2);
-                    } else if (o[2]) { [render setMeshBytes:bytes length:o[2] atIndex:2]; cur_rtlab[2] = 0; }
+                        cur_rargs_off[2] = toff; cur_rargs_len[2] = o[2];
+                    } else if (o[2]) { [render setMeshBytes:bytes length:o[2] atIndex:2]; cur_rtlab[2] = 0; cur_rargs_len[2] = 0; }
                     break;
                 case 3:
                     if (o[3] && cur_rh[3][0] != o[3]) { fn_r_obuf(render, sel_r_obuf, OBJ(o[3]), 0, 0); cur_rh[3][0] = o[3]; }
                     if (o[4] && cur_rh[3][1] != o[4]) { fn_r_obuf(render, sel_r_obuf, OBJ(o[4]), 0, 1); cur_rh[3][1] = o[4]; }
-                    if (use_tlab) {
+                    if (same_args) {
+                    } else if (use_tlab) {
                         if (!cur_rtlab[3]) { fn_r_obuf(render, sel_r_obuf, tlab, (NSUInteger)toff, 2); cur_rtlab[3] = 1; }
                         else fn_r_oboff(render, sel_r_oboff, toff, 2);
-                    } else if (o[2]) { [render setObjectBytes:bytes length:o[2] atIndex:2]; cur_rtlab[3] = 0; }
+                        cur_rargs_off[3] = toff; cur_rargs_len[3] = o[2];
+                    } else if (o[2]) { [render setObjectBytes:bytes length:o[2] atIndex:2]; cur_rtlab[3] = 0; cur_rargs_len[3] = 0; }
                     break;
-                default:
-                    ok = 0;
                 }
                 break;
             }
@@ -2136,7 +2140,7 @@ static NTSTATUS submit(void *p)
                     RESET_COMPUTE_CACHE();
                     cur_cpipe = sp_key;
                 } else {
-                    cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0;
+                    cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; cur_cargs_len = 0;
                 }
                 fn_c_buf(compute, sel_c_buf, sb, (NSUInteger)aligned_off, 0);
                 fn_c_buf(compute, sel_c_buf, db, (NSUInteger)dst_off, 1);
@@ -5297,7 +5301,13 @@ static NTSTATUS set_thread_qos(void *p)
         if (kr == KERN_SUCCESS) ok = 1;
     } else if (!ok) {
         thread_precedence_policy_data_t prec;
-        prec.importance = 31;
+        if (a->qos_class <= QOS_CLASS_BACKGROUND) {
+            prec.importance = -15;
+        } else if (a->qos_class <= QOS_CLASS_UTILITY) {
+            prec.importance = -10;
+        } else {
+            prec.importance = 31;
+        }
         kern_return_t kr = thread_policy_set(
             pthread_mach_thread_np(pthread_self()),
             THREAD_PRECEDENCE_POLICY,

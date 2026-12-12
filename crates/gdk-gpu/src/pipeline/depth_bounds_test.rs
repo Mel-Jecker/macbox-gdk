@@ -55,8 +55,8 @@ fn fullscreen_vertex_shader() -> Arc<Shader> {
 
 fn host_shader(stage: &'static str, hw_stage: gdk_shader::HwStage, bytes: &[u8]) -> Arc<Shader> {
     let shader = shader(stage, bytes);
-    shader.translated.get_or_init(|| Some(Translated {
-        host: gdk_shader::emit::HostShader {
+    shader.translated.get_or_init(|| Some(Translated::new(
+        gdk_shader::emit::HostShader {
             stage: hw_stage,
             dxil: bytes.to_vec(),
             user_data: Vec::new(),
@@ -77,9 +77,10 @@ fn host_shader(stage: &'static str, hw_stage: gdk_shader::HwStage, bytes: &[u8])
             host_reads: Default::default(),
             msl: None,
         },
-        used: Vec::new(),
-        reads_typed_buffer: false,
-    }));
+        Vec::new(),
+        false,
+        None,
+    )));
     shader
 }
 

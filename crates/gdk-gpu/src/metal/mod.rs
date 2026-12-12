@@ -99,19 +99,47 @@ static GPU_NS: AtomicU64 = AtomicU64::new(0);
 static WORKING_SET: AtomicU64 = AtomicU64::new(0);
 /// Highest `MTLGPUFamilyApple*` reported at init (e.g. `1009` = Apple9, 0 if unknown).
 static GPU_FAMILY: AtomicU64 = AtomicU64::new(0);
+/// `MTLDevice.name` reported at init (e.g. `"Apple M4 Pro"`).
+static DEVICE_NAME: OnceLock<String> = OnceLock::new();
 
 pub(crate) fn working_set() -> u64 {
     WORKING_SET.load(Ordering::Relaxed)
 }
 
-#[cfg(test)]
 pub(crate) fn gpu_family() -> u64 {
-    GPU_FAMILY.load(Ordering::Relaxed)
+    let fam = GPU_FAMILY.load(Ordering::Relaxed);
+    if fam == 0 && on() {
+        let _ = metal();
+        GPU_FAMILY.load(Ordering::Relaxed)
+    } else {
+        fam
+    }
+}
+
+/// Host Metal device name reported by `MTLDevice.name` (e.g. `"Apple M4 Pro"`).
+#[allow(dead_code)]
+pub(crate) fn device_name() -> Option<&'static str> {
+    if DEVICE_NAME.get().is_none() && on() {
+        let _ = metal();
+    }
+    DEVICE_NAME.get().map(String::as_str)
+}
+
+/// True on Apple M4 series (2nd-gen RT + Dynamic Caching inside `Apple9`) and
+/// newer families (`Apple10`+).
+#[allow(dead_code)]
+pub(crate) fn is_m4_or_newer() -> bool {
+    is_m4_or_newer_for(gpu_family(), device_name())
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_m4_or_newer_for(gpu_family: u64, device_name: Option<&str>) -> bool {
+    gpu_family >= 1010
+        || (gpu_family == 1009 && device_name.is_some_and(|n| n.starts_with("Apple M4")))
 }
 
 /// Matches `format_supports_shader_atomic` in `tools/macos/metal-bridge-submit.sh`:
 /// `RG32_UINT` / `RG32_SINT` texture atomics require `gpu_family >= 1009` (Apple9+).
-#[cfg(test)]
 pub(crate) fn supports_rg32_shader_atomic() -> bool {
     gpu_family() >= 1009
 }
@@ -165,6 +193,8 @@ fn make() -> Result<Metal, String> {
     }
     WORKING_SET.store(init.working_set, Ordering::Relaxed);
     GPU_FAMILY.store(init.gpu_family, Ordering::Relaxed);
+    let dev_name = bridge::text(&init.name);
+    let _ = DEVICE_NAME.set(dev_name.clone());
     crate::nmt_tex::init();
     // The cost of one call into the library, for the rule of one call per
     // submission, present or batch and never one per draw.
@@ -175,7 +205,7 @@ fn make() -> Result<Metal, String> {
     }
     let call_ns = start.elapsed().as_nanos() as u64 / u64::from(calls);
     tracing::info!(
-        device = bridge::text(&init.name),
+        device = %dev_name,
         max_buffer_gib = init.max_buffer as f64 / f64::from(1u32 << 30),
         working_set_gib = init.working_set as f64 / f64::from(1u32 << 30),
         unified = init.unified != 0,

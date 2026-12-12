@@ -5439,11 +5439,12 @@ static NTSTATUS make_pipeline(void *p)
         id<MTLComputePipelineState> pipeline = nil;
         MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
         cd.computeFunction = function;
-        if (a->kind != 0) {
-            cd.buffers[0].mutability = MTLMutabilityImmutable;
-            cd.buffers[1].mutability = MTLMutabilityImmutable;
-            cd.buffers[2].mutability = MTLMutabilityImmutable;
-        }
+        // Buffers 0 (view heap), 1 (sampler heap), and 2 (per-dispatch TLAB /
+        // inline root args) are CPU-written before submission and immutable
+        // during GPU execution for both IR-converted and Direct MSL kernels.
+        cd.buffers[0].mutability = MTLMutabilityImmutable;
+        cd.buffers[1].mutability = MTLMutabilityImmutable;
+        cd.buffers[2].mutability = MTLMutabilityImmutable;
         u64 cthreads = a->threads_x * (a->threads_y ? a->threads_y : 1) * (a->threads_z ? a->threads_z : 1);
         if (cthreads > 0 && cthreads <= 1024) {
             cd.maxTotalThreadsPerThreadgroup = (NSUInteger)cthreads;
@@ -5612,6 +5613,14 @@ static NTSTATUS make_graphics(void *p)
                 descriptor = d;
                 d.vertexFunction = first;
                 d.fragmentFunction = fragment;
+                d.vertexBuffers[0].mutability = MTLMutabilityImmutable;
+                d.vertexBuffers[1].mutability = MTLMutabilityImmutable;
+                d.vertexBuffers[2].mutability = MTLMutabilityImmutable;
+                if (fragment) {
+                    d.fragmentBuffers[0].mutability = MTLMutabilityImmutable;
+                    d.fragmentBuffers[1].mutability = MTLMutabilityImmutable;
+                    d.fragmentBuffers[2].mutability = MTLMutabilityImmutable;
+                }
                 targets(d.colorAttachments);
                 d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
                 d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
@@ -5691,6 +5700,14 @@ static NTSTATUS make_graphics(void *p)
                 descriptor = d;
                 d.meshFunction = first;
                 d.fragmentFunction = fragment;
+                d.meshBuffers[0].mutability = MTLMutabilityImmutable;
+                d.meshBuffers[1].mutability = MTLMutabilityImmutable;
+                d.meshBuffers[2].mutability = MTLMutabilityImmutable;
+                if (fragment) {
+                    d.fragmentBuffers[0].mutability = MTLMutabilityImmutable;
+                    d.fragmentBuffers[1].mutability = MTLMutabilityImmutable;
+                    d.fragmentBuffers[2].mutability = MTLMutabilityImmutable;
+                }
                 targets(d.colorAttachments);
                 d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
                 d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
@@ -5747,6 +5764,25 @@ static NTSTATUS make_graphics(void *p)
                 d.objectFunction = first;
                 d.meshFunction = geometry;
                 d.fragmentFunction = fragment;
+                d.objectBuffers[0].mutability = MTLMutabilityImmutable;
+                d.objectBuffers[1].mutability = MTLMutabilityImmutable;
+                d.objectBuffers[2].mutability = MTLMutabilityImmutable;
+                d.objectBuffers[4].mutability = MTLMutabilityImmutable;
+                d.objectBuffers[5].mutability = MTLMutabilityImmutable;
+                d.meshBuffers[0].mutability = MTLMutabilityImmutable;
+                d.meshBuffers[1].mutability = MTLMutabilityImmutable;
+                d.meshBuffers[2].mutability = MTLMutabilityImmutable;
+                d.meshBuffers[4].mutability = MTLMutabilityImmutable;
+                d.meshBuffers[5].mutability = MTLMutabilityImmutable;
+                if (fragment) {
+                    d.fragmentBuffers[0].mutability = MTLMutabilityImmutable;
+                    d.fragmentBuffers[1].mutability = MTLMutabilityImmutable;
+                    d.fragmentBuffers[2].mutability = MTLMutabilityImmutable;
+                }
+                if (prims > 0 && prims <= 1024) {
+                    d.maxTotalThreadsPerMeshThreadgroup = (NSUInteger)prims;
+                    if ((prims & 31) == 0) d.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
+                }
                 targets(d.colorAttachments);
                 d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
                 d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
@@ -6045,11 +6081,21 @@ static id<MTLComputePipelineState> detile_pipeline_kind(int batched)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:DETILE_SOURCE] options:nil error:&e];
+        MTLCompileOptions *opts = [MTLCompileOptions new];
+        opts.languageVersion = MTLLanguageVersion3_2;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:DETILE_SOURCE] options:opts error:&e];
         static NSString *names[2] = {@"detile_2d_to_linear", @"detile_batch_2d_to_linear"};
         for (int i = 0; i < 2; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
-            made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+            if (f) {
+                MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+                cd.computeFunction = f;
+                cd.maxTotalThreadsPerThreadgroup = 64;
+                cd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+                cd.buffers[0].mutability = MTLMutabilityImmutable;
+                cd.buffers[2].mutability = MTLMutabilityImmutable;
+                made[i] = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&e];
+            }
             if (!made[i]) fprintf(stderr, "macbox_metal: %s failed: %s\n", names[i].UTF8String, e.localizedDescription.UTF8String ?: "?");
         }
     });
@@ -6166,11 +6212,22 @@ static id<MTLComputePipelineState> shadow_sync_pipeline(u64 mode)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:SHADOW_SYNC_SOURCE] options:nil error:&e];
+        MTLCompileOptions *opts = [MTLCompileOptions new];
+        opts.languageVersion = MTLLanguageVersion3_2;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:SHADOW_SYNC_SOURCE] options:opts error:&e];
         static NSString *names[2] = { @"shadow_copy_bytes", @"shadow_widen_rgb32" };
+        static const NSUInteger max_tg[2] = { 256, 64 };
         for (int i = 0; i < 2; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
-            if (f) made[i] = [device newComputePipelineStateWithFunction:f error:&e];
+            if (f) {
+                MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+                cd.computeFunction = f;
+                cd.maxTotalThreadsPerThreadgroup = max_tg[i];
+                cd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+                cd.buffers[0].mutability = MTLMutabilityImmutable;
+                cd.buffers[2].mutability = MTLMutabilityImmutable;
+                made[i] = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&e];
+            }
             if (!made[i]) fprintf(stderr, "macbox_metal: shadow_sync[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
     });
@@ -6834,9 +6891,17 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:nil error:&e];
+        MTLCompileOptions *opts = [MTLCompileOptions new];
+        opts.languageVersion = MTLLanguageVersion3_2;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:opts error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"clamp_batch"];
-        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (f) {
+            MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+            cd.computeFunction = f;
+            cd.maxTotalThreadsPerThreadgroup = 64;
+            cd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+            made = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&e];
+        }
         if (!made) fprintf(stderr, "macbox_metal: indirect clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
     });
     return made;

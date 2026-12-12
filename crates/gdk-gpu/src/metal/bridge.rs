@@ -616,12 +616,11 @@ pub(crate) struct Bridge {
 
 static SHARED: std::sync::OnceLock<Bridge> = std::sync::OnceLock::new();
 
-/// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` (0x21)
-/// and optionally Mach `THREAD_TIME_CONSTRAINT_POLICY` (when `realtime` is
-/// true) through the Metal Unix bridge so Apple Silicon keeps it on P-cores.
-/// Returns `(ok, status, qos_rc, rt_kr)`.
-pub(crate) fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
-    const QOS_CLASS_USER_INTERACTIVE: u64 = 0x21;
+/// Sets the calling macOS thread's QoS class (and optionally Mach
+/// `THREAD_TIME_CONSTRAINT_POLICY`) through the Metal Unix bridge so Apple
+/// Silicon schedules latency-critical threads on P-cores and background pools
+/// on E-cores. Returns `(ok, status, qos_rc, rt_kr)`.
+pub(crate) fn set_current_thread_qos(qos_class: u64, realtime: bool) -> (bool, i32, i64, i64) {
     let bridge = if let Some(&b) = SHARED.get() {
         b
     } else if let Ok(b) = Bridge::load() {
@@ -631,7 +630,7 @@ pub(crate) fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64
         return (false, -1, -1, -1);
     };
     let mut args = ThreadQosArgs {
-        qos_class: QOS_CLASS_USER_INTERACTIVE,
+        qos_class,
         relative: 0,
         rt_period_ns: if realtime { 5_333_333 } else { 0 },
         rt_comp_ns: if realtime { 4_800_000 } else { 0 },
@@ -643,6 +642,26 @@ pub(crate) fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64
     // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `metal-bridge.sh`.
     let status = unsafe { bridge.call(Call::ThreadQos, &mut args) };
     (status == 0 && args.ok != 0, status, args.qos_rc as i64, args.rt_kr as i64)
+}
+
+/// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` (0x21)
+/// and optionally Mach `THREAD_TIME_CONSTRAINT_POLICY` (when `realtime` is
+/// true) through the Metal Unix bridge so Apple Silicon keeps it on P-cores.
+/// Returns `(ok, status, qos_rc, rt_kr)`.
+pub(crate) fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
+    const QOS_CLASS_USER_INTERACTIVE: u64 = 0x21;
+    set_current_thread_qos(QOS_CLASS_USER_INTERACTIVE, realtime)
+}
+
+/// Demotes a background worker thread to `QOS_CLASS_UTILITY` (0x11) on macOS
+/// native Metal so Apple Silicon steers streaming/compile bursts onto E-cores
+/// instead of competing with gameplay and GPU submit threads on P-cores.
+pub(crate) fn demote_current_thread_qos() -> (bool, i32, i64, i64) {
+    const QOS_CLASS_UTILITY: u64 = 0x11;
+    if !super::on() {
+        return (false, -1, -1, -1);
+    }
+    set_current_thread_qos(QOS_CLASS_UTILITY, false)
 }
 
 /// `NtQueryVirtualMemory`'s class for a module's unix library (Wine's

@@ -13,8 +13,28 @@ use crate::ir::{Inst, Reg};
 const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 const RAY_FLAG_FORCE_OPAQUE: u32 = 0x1;
 const RAY_FLAG_FORCE_NON_OPAQUE: u32 = 0x2;
+/// `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH` (`0x4`): for visibility-only
+/// opaque queries (hit/miss only, no closest-hit distance or attributes),
+/// hardware RT traversal stops at the first opaque triangle hit.
+const RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
 const RAY_FLAG_CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
 const RAY_FLAG_CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
+
+fn opaque_query_flags(site: &sites::Site, field_mask: u8) -> u32 {
+    let mut flags = (site.flags & !RAY_FLAG_FORCE_NON_OPAQUE)
+        | RAY_FLAG_FORCE_OPAQUE
+        | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
+    let needs_closest_attrs = site.needs_t()
+        || field_mask != 0
+        || site
+            .outputs
+            .iter()
+            .any(|o| matches!(o.1, Meaning::HitKind | Meaning::BaryI | Meaning::BaryJ));
+    if site.body.is_none() && !needs_closest_attrs {
+        flags |= RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
+    }
+    flags
+}
 
 /// Live state of an open candidate-body `RayQuery` between `Trace` and `Committed`.
 #[derive(Clone, Copy)]
@@ -97,12 +117,21 @@ impl Lower<'_> {
             self.s.m.i32(1),
             self.s.m.f32(0),
         );
+        let needs_t = site.needs_t();
+        let needs_kind = site.outputs.iter().any(|o| o.1 == Meaning::HitKind);
+        let needs_bary = site
+            .outputs
+            .iter()
+            .any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
+        let field_mask = sites::committed_field_mask(s.site);
+        let needs_fields = field_mask != 0;
+        let any_hit_attrs = needs_t || needs_kind || needs_bary || needs_fields;
+
         // Force opaque + skip procedural primitives so Apple Silicon's hardware
         // RT intersector completes traversal in a single Proceed() with zero
-        // shader callbacks.
-        let raw_flags = (site.flags & !RAY_FLAG_FORCE_NON_OPAQUE)
-            | RAY_FLAG_FORCE_OPAQUE
-            | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
+        // shader callbacks; for visibility-only rays (no closest-hit attrs),
+        // also end search on the first opaque hit.
+        let raw_flags = opaque_query_flags(site, field_mask);
         let rq = self.alloc_ray_query(raw_flags);
         let c0 = self.cur;
         let valid = self.ray_valid(tmin, tmax, origin, direction);
@@ -123,15 +152,6 @@ impl Lower<'_> {
         let _ = self.s.op(d, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
         let status = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
-        let needs_t = site.needs_t();
-        let needs_kind = site.outputs.iter().any(|o| o.1 == Meaning::HitKind);
-        let needs_bary = site
-            .outputs
-            .iter()
-            .any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
-        let field_mask = sites::committed_field_mask(s.site);
-        let needs_fields = field_mask != 0;
-        let any_hit_attrs = needs_t || needs_kind || needs_bary || needs_fields;
 
         let hit_vals = if any_hit_attrs {
             // Gate committed hit attribute/field queries inside `if (hit)` so
@@ -849,5 +869,58 @@ impl Lower<'_> {
             self.write(inst, reg, v, guard);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod visibility_flag_tests {
+    use super::sites::{Meaning, Site, Tmin};
+    use super::{
+        RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, RAY_FLAG_FORCE_OPAQUE,
+        RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, opaque_query_flags,
+    };
+
+    fn test_site(outputs: &'static [(u8, Meaning)]) -> Site {
+        Site {
+            entry: 0,
+            exit: 0,
+            test: 0,
+            bottom: None,
+            ray: [0; 7],
+            view: 0,
+            roots: &[],
+            flags: 0,
+            mask: 0xFF,
+            tmin: Tmin::Const(0.0),
+            outputs,
+            loads: &[],
+            body: None,
+            pair: None,
+        }
+    }
+
+    #[test]
+    fn visibility_only_opaque_query_sets_accept_first_hit() {
+        let vis = test_site(&[(0, Meaning::Hit), (1, Meaning::Zero)]);
+        let flags = opaque_query_flags(&vis, 0);
+        assert_ne!(flags & RAY_FLAG_FORCE_OPAQUE, 0);
+        assert_ne!(flags & RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0);
+        assert_ne!(flags & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0);
+
+        // Closest-hit distance or attributes must not terminate early.
+        let with_t = test_site(&[(0, Meaning::Hit), (1, Meaning::CommittedTOrEntry)]);
+        assert_eq!(
+            opaque_query_flags(&with_t, 0) & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            0
+        );
+        let with_bary = test_site(&[(0, Meaning::Hit), (1, Meaning::BaryI)]);
+        assert_eq!(
+            opaque_query_flags(&with_bary, 0) & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            0
+        );
+        assert_eq!(
+            opaque_query_flags(&vis, 1) & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            0
+        );
     }
 }

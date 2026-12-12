@@ -951,7 +951,11 @@ impl Layout {
         depth_pitch: usize,
     ) -> Result<(), Error> {
         self.walk(
-            Buffers::Tile { tiled, linear },
+            Buffers::Tile {
+                tiled,
+                linear,
+                tiled_base: 0,
+            },
             mip,
             slice,
             row_pitch,
@@ -999,7 +1003,7 @@ impl Layout {
             None => 0..m.height,
         };
         let (tiled_len, linear_len) = match &copy {
-            Buffers::Tile { tiled, linear } => (tiled.len(), linear.len()),
+            Buffers::Tile { tiled, linear, .. } => (tiled.len(), linear.len()),
             Buffers::Detile { tiled, linear } => (tiled.len(), linear.len()),
         };
         let tiled_need = if matches!(copy, Buffers::Detile { .. }) { self.bytes_from(mip) } else { self.size };
@@ -1060,13 +1064,256 @@ impl Layout {
             }
             return Ok(());
         }
+        // Multi-threaded row-band detiling for large 2D surfaces (>= 4 MiB):
+        // splits into up to 4 bands aligned to 16 rows (a multiple of every
+        // micro-tile height) so each band keeps micro-tile cache locality.
+        const PARALLEL_DETILE_BYTES: usize = 4 * 1024 * 1024;
+        const PARALLEL_DETILE_THREADS: usize = 4;
+        const BAND_ROW_ALIGN: u32 = 16;
+        let row_count = row_range.end - row_range.start;
+        if depth == 1
+            && row_count >= BAND_ROW_ALIGN * 2
+            && (row_count as usize).saturating_mul(bytes) >= PARALLEL_DETILE_BYTES
+            && let Buffers::Detile { tiled, linear } = copy
+        {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(PARALLEL_DETILE_THREADS);
+            if workers > 1 {
+                let mut splits = Vec::with_capacity(workers + 1);
+                splits.push(row_range.start);
+                for k in 1..workers {
+                    let raw = row_range.start + (row_count * k as u32) / workers as u32;
+                    let aligned = (raw / BAND_ROW_ALIGN) * BAND_ROW_ALIGN;
+                    let prev = *splits.last().unwrap();
+                    if aligned > prev && aligned < row_range.end {
+                        splits.push(aligned);
+                    }
+                }
+                splits.push(row_range.end);
+                if splits.len() > 2 {
+                    let mut bands: Vec<(std::ops::Range<u32>, &mut [u8])> =
+                        Vec::with_capacity(splits.len() - 1);
+                    let start_byte = (row_range.start - y_base) as usize * row_pitch;
+                    let mut rest = &mut linear[start_byte..];
+                    for w in splits.windows(2) {
+                        let (r0, r1) = (w[0], w[1]);
+                        let is_last = r1 == row_range.end;
+                        let band_bytes = if is_last {
+                            rest.len()
+                        } else {
+                            (r1 - r0) as usize * row_pitch
+                        };
+                        let (chunk, tail) = rest.split_at_mut(band_bytes);
+                        bands.push((r0..r1, chunk));
+                        rest = tail;
+                    }
+                    let use_micro = microtiles();
+                    std::thread::scope(|s| {
+                        let mut iter = bands.into_iter();
+                        let first_band = iter.next();
+                        for (band_rows, band_dst) in iter {
+                            s.spawn(move || {
+                                let y0 = band_rows.start;
+                                let mut sub = Buffers::Detile {
+                                    tiled,
+                                    linear: band_dst,
+                                };
+                                self.walk_tiled_band(
+                                    &mut sub,
+                                    m,
+                                    first,
+                                    row_pitch,
+                                    depth_pitch,
+                                    band_rows,
+                                    y0,
+                                    use_micro,
+                                );
+                            });
+                        }
+                        if let Some((band_rows, band_dst)) = first_band {
+                            let y0 = band_rows.start;
+                            let mut sub = Buffers::Detile {
+                                tiled,
+                                linear: band_dst,
+                            };
+                            self.walk_tiled_band(
+                                &mut sub,
+                                m,
+                                first,
+                                row_pitch,
+                                depth_pitch,
+                                band_rows,
+                                y0,
+                                use_micro,
+                            );
+                        }
+                    });
+                    return Ok(());
+                }
+            }
+            let mut copy = Buffers::Detile { tiled, linear };
+            self.walk_tiled_band(
+                &mut copy,
+                m,
+                first,
+                row_pitch,
+                depth_pitch,
+                row_range,
+                y_base,
+                microtiles(),
+            );
+            return Ok(());
+        }
+
+        // Multi-threaded macro-row-band tiling for large 2D non-tail surfaces (>= 4 MiB):
+        // each macro-tile row `y / bh` owns a disjoint contiguous byte range in `tiled`,
+        // allowing safe `split_at_mut` partitioning across up to 4 threads.
+        if depth == 1
+            && !self.thick
+            && m.tail.is_none()
+            && (row_count as usize).saturating_mul(bytes) >= PARALLEL_DETILE_BYTES
+            && let Buffers::Tile {
+                tiled,
+                linear,
+                tiled_base: 0,
+            } = copy
+        {
+            let [bw, bh, _] = self.block;
+            let align_rows = bh.max(BAND_ROW_ALIGN);
+            let workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(PARALLEL_DETILE_THREADS);
+            if workers > 1 && row_count >= align_rows * 2 && (row_range.start % bh) == 0 {
+                let mut splits = Vec::with_capacity(workers + 1);
+                splits.push(row_range.start);
+                for k in 1..workers {
+                    let raw = row_range.start + (row_count * k as u32) / workers as u32;
+                    let aligned = (raw / align_rows) * align_rows;
+                    let prev = *splits.last().unwrap();
+                    if aligned > prev && aligned < row_range.end {
+                        splits.push(aligned);
+                    }
+                }
+                splits.push(row_range.end);
+                if splits.len() > 2 {
+                    let (slice_idx, _) = self.split(first);
+                    let mip_base = (u64::from(slice_idx) * self.slice_size + m.offset) as usize;
+                    let log2 = self.alignment.trailing_zeros();
+                    let row_blocks = (m.pitch / bw) as usize;
+                    let tiled_at = |y: u32| mip_base + (((y / bh) as usize * row_blocks) << log2);
+                    let start_t = tiled_at(splits[0]);
+                    let mut rest_t = &mut tiled[start_t..];
+                    let mut cur_t = start_t;
+                    let mut bands: Vec<(std::ops::Range<u32>, &mut [u8], usize)> =
+                        Vec::with_capacity(splits.len() - 1);
+                    for w in splits.windows(2) {
+                        let (r0, r1) = (w[0], w[1]);
+                        let is_last = r1 == row_range.end;
+                        let chunk_len = if is_last {
+                            rest_t.len()
+                        } else {
+                            tiled_at(r1) - cur_t
+                        };
+                        let (chunk, tail) = rest_t.split_at_mut(chunk_len);
+                        bands.push((r0..r1, chunk, cur_t));
+                        cur_t += chunk_len;
+                        rest_t = tail;
+                    }
+                    let use_micro = microtiles();
+                    std::thread::scope(|s| {
+                        let mut iter = bands.into_iter();
+                        let first_band = iter.next();
+                        for (band_rows, band_tiled, band_base) in iter {
+                            s.spawn(move || {
+                                let mut sub = Buffers::Tile {
+                                    tiled: band_tiled,
+                                    linear,
+                                    tiled_base: band_base,
+                                };
+                                self.walk_tiled_band(
+                                    &mut sub,
+                                    m,
+                                    first,
+                                    row_pitch,
+                                    depth_pitch,
+                                    band_rows,
+                                    y_base,
+                                    use_micro,
+                                );
+                            });
+                        }
+                        if let Some((band_rows, band_tiled, band_base)) = first_band {
+                            let mut sub = Buffers::Tile {
+                                tiled: band_tiled,
+                                linear,
+                                tiled_base: band_base,
+                            };
+                            self.walk_tiled_band(
+                                &mut sub,
+                                m,
+                                first,
+                                row_pitch,
+                                depth_pitch,
+                                band_rows,
+                                y_base,
+                                use_micro,
+                            );
+                        }
+                    });
+                    return Ok(());
+                }
+            }
+            let mut copy = Buffers::Tile {
+                tiled,
+                linear,
+                tiled_base: 0,
+            };
+            self.walk_tiled_band(
+                &mut copy,
+                m,
+                first,
+                row_pitch,
+                depth_pitch,
+                row_range,
+                y_base,
+                microtiles(),
+            );
+            return Ok(());
+        }
+
+        self.walk_tiled_band(
+            &mut copy,
+            m,
+            first,
+            row_pitch,
+            depth_pitch,
+            row_range,
+            y_base,
+            microtiles(),
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_tiled_band(
+        &self,
+        copy: &mut Buffers<'_>,
+        m: &Mip,
+        first: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+        row_range: std::ops::Range<u32>,
+        y_base: u32,
+        use_micro: bool,
+    ) {
+        let n = self.desc.element_bytes as usize;
         // Whole 256-byte micro tiles grouped by macro-tile for cache-line
         // coalesced detile and tile on aligned 2D thin non-tail subresources.
-        if microtiles()
-            && self.microtiles_rows(&mut copy, m, first, row_pitch, (row_range.clone(), y_base))
+        if use_micro && self.microtiles_rows(copy, m, first, row_pitch, (row_range.clone(), y_base))
         {
             MICROTILE_COUNT.fetch_add(1, Relaxed);
-            return Ok(());
+            return;
         }
 
         // The low contiguous x bits repeat in every block. Tail origins are
@@ -1078,13 +1325,12 @@ impl Layout {
             .take_while(|&(x, &offset)| offset as usize == x * n)
             .count();
         match run * n {
-            4 => self.walk_runs::<4>(m, first, row_pitch, depth_pitch, row_range, y_base, &mut copy),
-            8 => self.walk_runs::<8>(m, first, row_pitch, depth_pitch, row_range, y_base, &mut copy),
-            16 => self.walk_runs::<16>(m, first, row_pitch, depth_pitch, row_range, y_base, &mut copy),
-            32 => self.walk_runs::<32>(m, first, row_pitch, depth_pitch, row_range, y_base, &mut copy),
+            4 => self.walk_runs::<4>(m, first, row_pitch, depth_pitch, row_range, y_base, copy),
+            8 => self.walk_runs::<8>(m, first, row_pitch, depth_pitch, row_range, y_base, copy),
+            16 => self.walk_runs::<16>(m, first, row_pitch, depth_pitch, row_range, y_base, copy),
+            32 => self.walk_runs::<32>(m, first, row_pitch, depth_pitch, row_range, y_base, copy),
             _ => unreachable!("GFX10 contiguous run width"),
         }
-        Ok(())
     }
 
     /// From staged-copy macbox-texture-microtiles.patch: copies each
@@ -1209,11 +1455,16 @@ impl Layout {
                     }
                 }
             }
-            Buffers::Tile { tiled: dst, linear: src } => {
+            Buffers::Tile {
+                tiled: dst,
+                linear: src,
+                tiled_base,
+            } => {
+                let tbase = *tiled_base;
                 for by in by_start..by_end {
                     let y0 = (by << bh_shift).max(y_start);
                     let y1 = ((by + 1) << bh_shift).min(y_end);
-                    let row_blk_base = base + ((by * row_blocks) << shift);
+                    let row_blk_base = base + ((by * row_blocks) << shift) - tbase;
                     for bx in (0..m_width).step_by(bw) {
                         let x1 = (bx + bw).min(m_width);
                         let blk_base = row_blk_base + ((bx >> bw_shift) << shift);
@@ -1464,6 +1715,7 @@ enum Buffers<'a> {
     Tile {
         tiled: &'a mut [u8],
         linear: &'a [u8],
+        tiled_base: usize,
     },
 }
 
@@ -1473,7 +1725,11 @@ impl Buffers<'_> {
             Self::Detile { tiled, linear } => {
                 linear[l..][..len].copy_from_slice(&tiled[t..][..len])
             }
-            Self::Tile { tiled, linear } => tiled[t..][..len].copy_from_slice(&linear[l..][..len]),
+            Self::Tile {
+                tiled,
+                linear,
+                tiled_base,
+            } => tiled[t - *tiled_base..][..len].copy_from_slice(&linear[l..][..len]),
         }
     }
 
@@ -1503,8 +1759,12 @@ impl Buffers<'_> {
                     }
                 }
             }
-            Self::Tile { tiled, linear } => {
-                let (dst, _) = tiled[t..].as_chunks_mut::<N>();
+            Self::Tile {
+                tiled,
+                linear,
+                tiled_base,
+            } => {
+                let (dst, _) = tiled[t - *tiled_base..].as_chunks_mut::<N>();
                 let (top, rest) = linear[l..].split_at(len);
                 let (top, _) = top.as_chunks::<N>();
                 if let Some(dy) = second {
@@ -2936,6 +3196,39 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn parallel_row_band_detile_matches_single_band_walk() {
+        // 1024x1024 RGBA8 = 4 MiB, hitting the parallel multi-band threshold.
+        let l = Layout::new(&Desc {
+            depth: 1,
+            ..desc(1024, 1024, 1, 4, Swizzle::SW_64KB_D)
+        })
+        .unwrap();
+        let tiled: Vec<u8> = (0..l.size as usize)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let pitch = 1024 * 4;
+        let len = 1024 * pitch;
+
+        // Reference: two 2 MiB halves (each below the 4 MiB parallel threshold).
+        let mut reference = vec![0u8; len];
+        l.detile_rows(&tiled, 0, 0, &mut reference, pitch, 0, 0..512)
+            .unwrap();
+        l.detile_rows(&tiled, 0, 0, &mut reference, pitch, 0, 512..1024)
+            .unwrap();
+
+        for micro in [false, true] {
+            TEST_MICROTILES.set(Some(micro));
+            let mut par = vec![0u8; len];
+            l.detile(&tiled, 0, 0, &mut par, pitch, 0).unwrap();
+            let mut retiled = vec![0u8; l.size as usize];
+            l.tile(&mut retiled, 0, 0, &par, pitch, 0).unwrap();
+            TEST_MICROTILES.set(None);
+            assert_eq!(par, reference, "detile micro={micro}");
+            assert_eq!(retiled, tiled, "tile round-trip micro={micro}");
         }
     }
 }
