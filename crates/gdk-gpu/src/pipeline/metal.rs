@@ -32,7 +32,9 @@ use crate::metal::stream::{ArgFix, GeometrySizes};
 use crate::metal::{DepthArgs, Handle, Program, RenderTargets, VertexInput, blend_word};
 
 /// What a draw sets besides the pipeline: `MTLCullMode`, `MTLWinding`,
-/// `MTLTriangleFillMode`, depth bias, slope and clamp, `MTLDepthClipMode`.
+/// `MTLTriangleFillMode`, depth bias, slope and clamp, `MTLDepthClipMode`,
+/// and whether the title asked for conservative rasterization (Metal has
+/// none; the recorder emulates it, see `list::metal::conservative_offsets`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Raster {
     pub(crate) cull: u64,
@@ -40,6 +42,7 @@ pub(crate) struct Raster {
     pub(crate) fill: u64,
     pub(crate) bias: [f32; 3],
     pub(crate) clip: u64,
+    pub(crate) conservative: bool,
 }
 
 /// Static compute-shader hazard summary computed once at pipeline creation.
@@ -977,6 +980,7 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
         fill: u64::from(r.FillMode == D3D12_FILL_MODE_WIREFRAME),
         bias: [r.DepthBias as f32, r.SlopeScaledDepthBias, r.DepthBiasClamp],
         clip: u64::from(!r.DepthClipEnable.as_bool()),
+        conservative: r.ConservativeRaster.0 != 0,
     };
     Ok((t, depth, depth_on || stencil_on, raster))
 }

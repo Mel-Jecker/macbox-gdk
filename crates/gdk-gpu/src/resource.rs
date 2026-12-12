@@ -752,10 +752,22 @@ fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
     GRAPHICS_ALLOCATOR | pages << 14 | alignment << 24 | memory << 29
 }
 
+/// Whether a committed resource's memory has to start zeroed. On the Metal
+/// path a render target's or depth buffer's contents live in a texture of
+/// the GPU's own, and D3D12 leaves them undefined until a clear, a discard
+/// or a copy: writing zeros into its title memory would only take a page
+/// of RAM for every page of it, which nothing reads.
+fn needs_zeroing(desc: &ResourceDesc, metal: bool) -> bool {
+    const RENDER_TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    !metal || desc.dimension == BUFFER || desc.flags & (RENDER_TARGET | DEPTH) == 0
+}
+
 impl Memory {
     /// A committed resource's memory: from the title's allocator if the
-    /// runtime named one, else our own; zeroed either way.
-    fn for_resource(info: AllocationInfo, heap_kind: u32) -> Result<Memory, HRESULT> {
+    /// runtime named one, else our own; zeroed either way unless `zero` is
+    /// false (our own is zeroed regardless).
+    fn for_resource(info: AllocationInfo, heap_kind: u32, zero: bool) -> Result<Memory, HRESULT> {
         let Some(&(alloc, _)) = ALLOCATOR.get() else {
             return Memory::new(info);
         };
@@ -764,8 +776,10 @@ impl Memory {
         let attributes = resource_attributes(info, heap_kind);
         let ptr =
             NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
-        // SAFETY: the allocator handed out `size` bytes.
-        unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
+        if zero {
+            // SAFETY: the allocator handed out `size` bytes.
+            unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
+        }
         Ok(Memory {
             ptr,
             layout,
@@ -2749,7 +2763,11 @@ pub(crate) extern "system" fn create_committed(
         heap = heap.kind,
         "committed resource"
     );
-    let memory = match Memory::for_resource(info, heap.kind) {
+    #[cfg(windows)]
+    let metal = crate::metal::on();
+    #[cfg(not(windows))]
+    let metal = false;
+    let memory = match Memory::for_resource(info, heap.kind, needs_zeroing(&desc, metal)) {
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
@@ -3498,6 +3516,29 @@ mod tests {
             mip_levels: mips,
             layout: 0,
             ..buffer(0)
+        }
+    }
+
+    /// On the Metal path only a render target's or depth buffer's memory
+    /// starts as the allocator gives it: buffers, sampled textures and
+    /// UAV-only textures are still zeroed, and the host path zeroes all.
+    #[test]
+    fn only_targets_and_depth_on_metal_skip_zeroing() {
+        const RENDER_TARGET: u32 = 1;
+        const DEPTH_STENCIL: u32 = 2;
+        const UNORDERED: u32 = 4;
+        let target = ResourceDesc { flags: RENDER_TARGET, ..texture(1920, 1080, 28, 1) };
+        let depth = ResourceDesc { flags: DEPTH_STENCIL, ..texture(1920, 1080, 45, 1) };
+        let both = ResourceDesc { flags: RENDER_TARGET | UNORDERED, ..texture(1920, 1080, 28, 1) };
+        let unordered = ResourceDesc { flags: UNORDERED, ..texture(1920, 1080, 28, 1) };
+        let sampled = texture(1920, 1080, 28, 1);
+        let written_buffer = ResourceDesc { flags: UNORDERED, ..buffer(1 << 20) };
+        for desc in [&target, &depth, &both] {
+            assert!(!needs_zeroing(desc, true), "{desc:?}");
+            assert!(needs_zeroing(desc, false), "{desc:?}");
+        }
+        for desc in [&unordered, &sampled, &buffer(1 << 20), &written_buffer] {
+            assert!(needs_zeroing(desc, true), "{desc:?}");
         }
     }
 

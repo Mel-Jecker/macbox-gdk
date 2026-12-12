@@ -288,6 +288,18 @@ pub fn metal_rumble_gamepad(slot: usize, low: u16, high: u16) -> bool {
     metal::metal().is_some_and(|metal| metal.rumble_gamepad(slot, low, high))
 }
 
+/// Sets an adaptive trigger (`target` 0 left, 1 right) or the light (`target`
+/// 2) of every native controller that has one, on the Metal backend. Trigger
+/// kinds: 0 off, 1 feedback (start, strength), 2 weapon (start, end,
+/// strength), 3 vibration (start, amplitude, frequency), 4 feedback by
+/// position (ten strengths), 5 vibration by position (frequency, ten
+/// amplitudes), 6 slope (start, end, start strength, end strength); the light
+/// takes red, green, blue. Every value is 0 to 1. Whether a controller took it.
+#[cfg(windows)]
+pub fn metal_gamepad_effect(target: u32, kind: u32, values: [f64; 12]) -> bool {
+    metal::metal().is_some_and(|metal| metal.gamepad_effect(target, kind, values))
+}
+
 /// Removes the direct-mapped Metal physical-page reservation starting at `base`.
 #[cfg(windows)]
 pub fn metal_physical_released(base: usize) {

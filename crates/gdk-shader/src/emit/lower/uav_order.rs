@@ -53,15 +53,32 @@ impl Order {
     }
 }
 
+/// Bitmask value representing unknown / global / unindexed UAV memory that
+/// conservatively aliases every resource.
+const ALL_RES: u64 = 1u64 << 63;
+
+#[inline]
+fn res_bit(idx: Option<usize>) -> u64 {
+    match idx {
+        Some(i) if i < 63 => 1u64 << i,
+        _ => ALL_RES,
+    }
+}
+
+#[inline]
+fn mask_conflicts(written: u64, res: u64) -> bool {
+    written != 0 && res != 0 && ((res & ALL_RES) != 0 || (written & ALL_RES) != 0 || (written & res) != 0)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
-    /// A UAV (or title memory) load.
-    Read,
-    /// A UAV store.
-    Write,
-    /// A UAV atomic: a write for loads after it, an access for stores
-    /// before it.
-    Atomic,
+    /// A UAV (or title memory) load on resource bitmask `u64`.
+    Read(u64),
+    /// A UAV store on resource bitmask `u64`.
+    Write(u64),
+    /// A UAV atomic on resource bitmask `u64`: a write for loads after it,
+    /// an access for stores before it.
+    Atomic(u64),
     /// A group barrier the program has (`s_barrier`, or one placed for
     /// LDS).
     Sync,
@@ -101,13 +118,13 @@ pub(super) fn applies(x: &Parts) -> bool {
     }
 }
 
-/// The used-resource entry a descriptor falls in (`Lower::used_kind`, as a
-/// free function).
+/// The used-resource index & entry a descriptor falls in (`Lower::used_kind`,
+/// as a free function).
 fn used_kind<'a>(
     native: &'a NativeProgram,
     scalar: &HashMap<Site, Address>,
     src: &Source,
-) -> Option<&'a UsedResource> {
+) -> Option<(usize, &'a UsedResource)> {
     if let Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } = src
     {
         return used_kind(native, scalar, args.first()?);
@@ -120,7 +137,8 @@ fn used_kind<'a>(
         return native
             .used
             .iter()
-            .find(|u| u.root == RootType::Descriptor && u.user_data == rp.user_data);
+            .enumerate()
+            .find(|(_, u)| u.root == RootType::Descriptor && u.user_data == rp.user_data);
     }
     let (Source::Loaded { load, first } | Source::Fetched { load, first }) = src else {
         return None;
@@ -134,10 +152,11 @@ fn used_kind<'a>(
     native
         .used
         .iter()
-        .filter(|u| {
+        .enumerate()
+        .filter(|(_, u)| {
             u.root == RootType::Table && u.user_data == rp.user_data && u.table_offset_dwords <= dword
         })
-        .max_by_key(|u| u.table_offset_dwords)
+        .max_by_key(|(_, u)| u.table_offset_dwords)
 }
 
 /// The UAV accesses and barriers of each block, in order.
@@ -154,25 +173,39 @@ fn accesses(
         .filter(|d| d.role != Role::Sampler)
         .map(|d| (d.site, &d.source))
         .collect();
-    let uav = |site: Site| {
-        descriptors
+    let uav_res = |site: Site| -> Option<u64> {
+        let (idx, u) = descriptors
             .get(&site)
-            .and_then(|src| used_kind(native, &scalar, src))
-            .is_some_and(|u| u.kind == ResourceType::Uav)
+            .and_then(|src| used_kind(native, &scalar, src))?;
+        (u.kind == ResourceType::Uav).then_some(res_bit(Some(idx)))
+    };
+    let site_res = |site: Site| -> u64 {
+        res_bit(
+            descriptors
+                .get(&site)
+                .and_then(|src| used_kind(native, &scalar, src))
+                .map(|(idx, _)| idx),
+        )
     };
     // Title memory: loads of it may see stores through views.
-    let mutable = |site: Site| {
-        scalar.get(&site).is_some_and(|a| match a.param {
-            CODE => false,
-            MEMORY => true,
-            param => native.layout.get(param).is_some_and(|rp| {
-                native.used.iter().any(|u| {
-                    u.root == RootType::Descriptor
-                        && u.user_data == rp.user_data
-                        && u.kind == ResourceType::Uav
-                })
+    let mutable_res = |site: Site| -> Option<u64> {
+        let a = scalar.get(&site)?;
+        match a.param {
+            CODE => None,
+            MEMORY => Some(ALL_RES),
+            param => native.layout.get(param).and_then(|rp| {
+                native
+                    .used
+                    .iter()
+                    .enumerate()
+                    .find(|(_, u)| {
+                        u.root == RootType::Descriptor
+                            && u.user_data == rp.user_data
+                            && u.kind == ResourceType::Uav
+                    })
+                    .map(|(idx, _)| res_bit(Some(idx)))
             }),
-        })
+        }
     };
     p.blocks
         .iter()
@@ -188,42 +221,40 @@ fn accesses(
                     Fields::Sopp { .. } if name == "s_barrier" => Some(Op::Sync),
                     Fields::Buffer { lds: false, .. } => {
                         if name.contains("store") {
-                            Some(Op::Write)
+                            Some(Op::Write(site_res((b, i))))
                         } else if name.contains("atomic") {
-                            Some(Op::Atomic)
-                        } else if (name.starts_with("buffer_load") || name.starts_with("tbuffer_load"))
-                            && uav((b, i))
-                        {
-                            Some(Op::Read)
+                            Some(Op::Atomic(site_res((b, i))))
+                        } else if name.starts_with("buffer_load") || name.starts_with("tbuffer_load") {
+                            uav_res((b, i)).map(Op::Read)
                         } else {
                             None
                         }
                     }
                     Fields::Image { .. } => {
                         if name.starts_with("image_store") {
-                            Some(Op::Write)
+                            Some(Op::Write(site_res((b, i))))
                         } else if name.starts_with("image_atomic") {
-                            Some(Op::Atomic)
-                        } else if name.starts_with("image_load") && uav((b, i)) {
-                            Some(Op::Read)
+                            Some(Op::Atomic(site_res((b, i))))
+                        } else if name.starts_with("image_load") {
+                            uav_res((b, i)).map(Op::Read)
                         } else {
                             None
                         }
                     }
                     Fields::Flat { lds: false, .. } if name.starts_with("global_") => {
                         if name.starts_with("global_load") {
-                            mutable((b, i)).then_some(Op::Read)
+                            mutable_res((b, i)).map(Op::Read)
                         } else if name.starts_with("global_atomic") {
-                            Some(Op::Atomic)
+                            Some(Op::Atomic(mutable_res((b, i)).unwrap_or(ALL_RES)))
                         } else {
-                            Some(Op::Write)
+                            Some(Op::Write(mutable_res((b, i)).unwrap_or(ALL_RES)))
                         }
                     }
                     Fields::Smem { .. }
                         if name.starts_with("s_load_dword")
                             && scalar.get(&(b, i)).is_some_and(|a| a.param == MEMORY) =>
                     {
-                        Some(Op::Read)
+                        Some(Op::Read(ALL_RES))
                     }
                     _ => None,
                 };
@@ -239,44 +270,44 @@ fn accesses(
         .collect()
 }
 
-/// UAV accesses since the last group barrier.
+/// UAV accesses since the last group barrier, tracked per `UsedResource` bit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Since {
-    /// A store.
-    written: bool,
-    /// An atomic.
-    atomic: bool,
+    /// Bitmask of `UsedResource` indices stored to since last barrier.
+    written: u64,
+    /// Bitmask of `UsedResource` indices atomically accessed since last barrier.
+    atomic: u64,
 }
 
 impl Since {
     fn or(self, o: Since) -> Since {
         Since {
-            written: self.written || o.written,
-            atomic: self.atomic || o.atomic,
+            written: self.written | o.written,
+            atomic: self.atomic | o.atomic,
         }
     }
 
     /// Whether `op` may run before what these did in the other host wave.
     fn stale(self, op: Op) -> bool {
         match op {
-            Op::Read => self.written || self.atomic,
-            Op::Atomic => self.written,
-            Op::Write | Op::Sync => false,
+            Op::Read(r) => mask_conflicts(self.written | self.atomic, r),
+            Op::Atomic(r) => mask_conflicts(self.written, r),
+            Op::Write(_) | Op::Sync => false,
         }
     }
 
     fn after(self, op: Op) -> Since {
         match op {
             Op::Sync => Since::default(),
-            Op::Write => Since {
-                written: true,
+            Op::Write(r) => Since {
+                written: self.written | r,
                 ..self
             },
-            Op::Atomic => Since {
-                atomic: true,
+            Op::Atomic(r) => Since {
+                atomic: self.atomic | r,
                 ..self
             },
-            Op::Read => self,
+            Op::Read(_) => self,
         }
     }
 }
@@ -305,22 +336,37 @@ pub(crate) fn analyze_with(
     lockstep: Option<&super::super::lockstep::Plan>,
 ) -> Option<Order> {
     let ops = accesses(p, native, res, syncs);
-    let any = |want: &dyn Fn(Op) -> bool| ops.iter().flatten().any(|&(_, op)| want(op));
-    let writes = any(&|op| op == Op::Write);
-    if !(writes || any(&|op| op == Op::Atomic))
-        || !(any(&|op| op == Op::Read) || writes && any(&|op| op == Op::Atomic))
-    {
+    let mut writes_mask = 0u64;
+    let mut atomics_mask = 0u64;
+    let mut reads_mask = 0u64;
+    for &(_, op) in ops.iter().flatten() {
+        match op {
+            Op::Write(r) => writes_mask |= r,
+            Op::Atomic(r) => atomics_mask |= r,
+            Op::Read(r) => reads_mask |= r,
+            Op::Sync => {}
+        }
+    }
+    let read_after_write =
+        mask_conflicts(writes_mask | atomics_mask, reads_mask) || (reads_mask & ALL_RES) != 0 && (writes_mask | atomics_mask) != 0;
+    let atomic_after_write =
+        mask_conflicts(writes_mask, atomics_mask) || (atomics_mask & ALL_RES) != 0 && writes_mask != 0;
+    if !(read_after_write || atomic_after_write) {
         return None;
     }
     let n = p.blocks.len();
     // An indirect branch: successors are not known. Every load and every
-    // atomic after a store is taken as unordered.
+    // atomic after a store on an aliasing resource is taken as unordered.
     if p.blocks.iter().any(|b| matches!(b.exit, Exit::Indirect)) {
         let unordered: Set<(usize, usize)> = ops
             .iter()
             .enumerate()
             .flat_map(|(b, o)| o.iter().map(move |&(i, op)| (b, i, op)))
-            .filter(|&(_, _, op)| op == Op::Read || op == Op::Atomic && writes)
+            .filter(|&(_, _, op)| match op {
+                Op::Read(r) => mask_conflicts(writes_mask | atomics_mask, r),
+                Op::Atomic(r) => mask_conflicts(writes_mask, r),
+                Op::Write(_) | Op::Sync => false,
+            })
             .map(|(b, i, _)| (b, i))
             .collect();
         let order = Order {
@@ -331,10 +377,9 @@ pub(crate) fn analyze_with(
     }
     let step = in_step_with(p, st, lockstep);
     let succ = |b: usize| p.blocks[b].exit.successors();
-    // For blocks outside the step: whether a load (`.0`), or an atomic
-    // (`.1`), is reached from the block's start through such blocks with no
-    // barrier first.
-    let mut reach = vec![(false, false); n];
+    // For blocks outside the step: bitmasks of loads (`.0`) and atomics (`.1`)
+    // reached from the block's start through such blocks with no barrier first.
+    let mut reach = vec![(0u64, 0u64); n];
     let mut through = vec![false; n];
     for b in (0..n).filter(|&b| !step[b]) {
         let mut synced = false;
@@ -344,9 +389,9 @@ pub(crate) fn analyze_with(
                     synced = true;
                     break;
                 }
-                Op::Read => reach[b].0 = true,
-                Op::Atomic => reach[b].1 = true,
-                Op::Write => {}
+                Op::Read(r) => reach[b].0 |= r,
+                Op::Atomic(r) => reach[b].1 |= r,
+                Op::Write(_) => {}
             }
         }
         through[b] = !synced;
@@ -356,7 +401,7 @@ pub(crate) fn analyze_with(
         for b in (0..n).filter(|&b| !step[b] && through[b]) {
             for t in succ(b) {
                 if !step[t] {
-                    let r = (reach[b].0 || reach[t].0, reach[b].1 || reach[t].1);
+                    let r = (reach[b].0 | reach[t].0, reach[b].1 | reach[t].1);
                     changed |= std::mem::replace(&mut reach[b], r) != r;
                 }
             }
@@ -386,10 +431,14 @@ pub(crate) fn analyze_with(
                 }
                 since = since.after(op);
             }
-            // Into code only some lanes run that reaches a load (or an
+            // Into code only some lanes run that reaches an aliasing load (or
             // atomic, after a store) before any barrier: sync at the end.
-            let into = |t: usize| !step[t] && (reach[t].0 || since.written && reach[t].1);
-            if step[b] && since.stale(Op::Read) && succ(b).into_iter().any(into) {
+            let into = |t: usize| {
+                !step[t]
+                    && (mask_conflicts(since.written | since.atomic, reach[t].0)
+                        || mask_conflicts(since.written, reach[t].1))
+            };
+            if step[b] && (since.written | since.atomic) != 0 && succ(b).into_iter().any(into) {
                 found.barriers.insert((b, p.blocks[b].insts.len()));
                 since = Since::default();
             }

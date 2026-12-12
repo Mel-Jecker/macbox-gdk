@@ -77,8 +77,9 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_DISPLAY_MODE=<WxH[@Hz]>` | Override the DXGI output display mode reported to the title (default `3840x2160@60`; e.g. `1920x1080@120`) |
 | `MACBOX_PRESENT_METALFX=1` | Upscale the final presented plane with `MTLFXSpatialScaler` whenever the fitted destination viewport is larger than the presented texture |
 | `MACBOX_METAL_RETINA=0` | Keep the Metal layer at scale 1 instead of the window's screen scale (by default the drawable matches the window's pixels on Retina displays, so the picture is not upscaled again by the system) |
-| `MACBOX_COMPUTE_BUDGET_MS=<ms>` | Live-gameplay per-frame wait budget for newly compiled compute pipelines (adaptive default: `100` ms on first use when `<= 8` pipelines are queued, dropping to `20` ms during bursts or on repeat frames; setting this fixes an exact budget) |
-| `MACBOX_GRAPHICS_BUDGET_MS=<ms>` | Live-gameplay per-frame wait budget for newly compiled graphics pipelines (adaptive default: `80` ms on first use when `<= 8` pipelines are queued, dropping to `12` ms during bursts or on repeat frames; setting this fixes an exact budget) |
+| `MACBOX_PIPELINE_SKIP=1` | Skip a draw or dispatch whose pipeline is not compiled within the frame's wait budget, instead of waiting for it (the default). Keeps frames short while a cold cache compiles, but a pass the title draws only once, such as a table at load, then stays missing for the session |
+| `MACBOX_COMPUTE_BUDGET_MS=<ms>` | Per-frame wait budget for newly compiled compute pipelines during gameplay; setting it also turns on skipping (`MACBOX_PIPELINE_SKIP=1`). Without a value, skipping uses an adaptive budget of `6` ms on first use when `<= 8` pipelines are queued, else `4` ms |
+| `MACBOX_GRAPHICS_BUDGET_MS=<ms>` | Per-frame wait budget for newly compiled graphics pipelines during gameplay; setting it also turns on skipping (`MACBOX_PIPELINE_SKIP=1`). Without a value, skipping uses an adaptive budget of `4` ms on first use when `<= 8` pipelines are queued, else `2` ms |
 | `MACBOX_WINDOW_MAX=<WxH>` | Maximum initial window size (e.g. `1280x720`) |
 | `MACBOX_FULLSCREEN=1` | Show the title in a borderless window covering the whole display (the one under the pointer at launch, or the one `MACBOX_WINDOW_SECONDARY` names); moved to another display, it covers that one. `MACBOX_WINDOW_MAX` is then ignored. The title's render resolution is unchanged; upscaling and frame generation output at the display's size (`./macbox.sh --fullscreen`) |
 | `MACBOX_PRESENT_PLANE=<n>` | Override presented swapchain plane index (Series S multi-plane defaults to plane `0`) |
@@ -100,6 +101,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_METAL_BUFFER_CACHE=0\|1` | 4,096-slot per-thread cache for inline constant and non-typed placed buffer descriptors. Only full single-wrap mappings are reused, within the same frame and unmap epoch. `tools/macos/run.sh` sets `1`. |
 | `MACBOX_METAL_NO_CACHE=1` | Disable the MacBox Metal disk cache |
 | `MACBOX_METAL_SERIAL_COMPUTE=0\|direct\|pipeline\|1` | Compute encoder sync mode (default `0`: concurrent, only the title's barriers order dispatches; `direct`: also a barrier on direct compute pipeline switches; `pipeline`: a barrier on every compute pipeline switch; `1`: strict serial) |
+| `MACBOX_METAL_CONSERVATIVE=3\|5\|1` | Conservative rasterization emulation: a draw whose pipeline asks for it is repeated at sub-pixel viewport offsets, this many samples per axis (default `3`, half-pixel steps; `5`, quarter-pixel; `1` off). Metal has no conservative rasterization; without it, tile-resolution light binning drops lights from whole screen tiles |
 | `MACBOX_METAL_INDIRECT_COMPUTE_CUT=0\|1` | mac: `1` commits earlier Metal work before each indirect compute dispatch (without waiting on the CPU), so the dispatch never reads stale GPU-written arguments, which shows as geometry flickering. `tools/macos/run.sh` defaults to `1`; the bridge's default when unset is `0` (work stays batched). The extra command buffers can cost some performance |
 | `MACBOX_METAL_PER_CB_RESIDENCY=0` | Attach `MTLResidencySet` to `MTLCommandQueue` instead of per command buffer via `useResidencySet:` (default per-CB) |
 | `MACBOX_PHYSICAL_MAP_STATS=0\|1` | `1`: log a `physical section mapping` line per XMem physical-page section every 5 s while the title maps pages: MiB mapped now, peak and ever mapped, and how many 64 MiB and 256 MiB chunks hold a mapped page now and at peak (default `0`). |
@@ -204,6 +206,9 @@ performance preset.
 On the Metal backend, MacBox uses macOS Game Controller for native gamepad
 input and Core Haptics for rumble, including DualShock 4 controllers that
 expose haptic actuators. `MACBOX_PAD_RUMBLE=0` disables controller vibration.
+A title profile (`MACBOX_TITLE_HOOKS`) with a `[pad_effects]` section also passes
+the title's adaptive trigger and light bar effects on to a DualSense;
+`MACBOX_PAD_EFFECTS=0` leaves them out.
 
 Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers work out of the box. For DualShock 4 / DualSense controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).
 

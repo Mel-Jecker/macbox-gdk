@@ -391,6 +391,10 @@ impl Owners {
     /// Adds `delta` to the cover of the pages `[start, start + len)` touches,
     /// naming or unnaming those it changes.
     fn cover(&mut self, start: u64, len: u64, delta: i32) {
+        self.cover_inner(start, len, delta, true);
+    }
+
+    fn cover_inner(&mut self, start: u64, len: u64, delta: i32, mark_exposed: bool) {
         for (page, _) in pages(start, len) {
             let Some(entry) = self.entry(page, delta > 0) else { continue };
             let count = &mut self.blocks[entry / BLOCK - 1].covered[entry % BLOCK];
@@ -403,7 +407,8 @@ impl Owners {
                 let mask = 1u64 << (p & 63);
                 if after {
                     let named = self.named(entry);
-                    if let Some((id, _)) = named
+                    if mark_exposed
+                        && let Some((id, _)) = named
                         && let Some(Some(n)) = self.ids.get_mut(id as usize)
                     {
                         n.exposed = true;
@@ -592,7 +597,7 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
     {
         n.covered = true;
         o.ids[id as usize] = Some(n);
-        o.cover(n.va, n.len, 1);
+        o.cover_inner(n.va, n.len, 1, false);
     }
     Some(id)
 }
@@ -620,6 +625,45 @@ pub(crate) fn exposed_or_covered_ids(ids: &[u32]) -> std::collections::HashSet<u
         }
     }
     out
+}
+
+/// Returns the subset of wrap `ids` that are explicitly exposed in a GPU page
+/// table (or missing from `OWNERS`), ignoring proactive `MIN_PROACTIVE_WRAP`
+/// coverage so idle cold wraps can be two-phase uncovered before unresidency.
+pub(crate) fn exposed_ids(ids: &[u32]) -> std::collections::HashSet<u32> {
+    let mut out = std::collections::HashSet::new();
+    if ids.is_empty() {
+        return out;
+    }
+    let o = owners();
+    for &id in ids {
+        let keep = match o.ids.get(id as usize).copied().flatten() {
+            Some(n) => n.exposed,
+            None => true,
+        };
+        if keep {
+            out.insert(id);
+        }
+    }
+    out
+}
+
+/// Removes proactive coverage from wrap `id` if it was only proactively
+/// covered (`covered && !exposed`). Returns `true` if coverage was removed
+/// (caller must wait for in-flight GPU work to finish before unresidency), or
+/// `false` if already uncovered or explicitly exposed.
+pub(crate) fn uncover_proactive_if_unexposed(id: u32) -> bool {
+    let mut o = owners();
+    let Some(Some(mut n)) = o.ids.get(id as usize).copied() else {
+        return false;
+    };
+    if !n.covered || n.exposed {
+        return false;
+    }
+    n.covered = false;
+    o.ids[id as usize] = Some(n);
+    o.cover(n.va, n.len, -1);
+    true
 }
 
 /// Atomically unmaps wrap `id` (`len` bytes at `va`) ONLY if it is still live
@@ -695,7 +739,7 @@ pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Optio
             o.cover(start, end - start, -1);
         }
     }
-    (true, was.exposed)
+    (true, was.exposed || was.covered)
 }
 
 /// Allocates a descriptor-heap pair slot (`len` bytes at GPU address `gpu`)

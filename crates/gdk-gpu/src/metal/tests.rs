@@ -5304,6 +5304,80 @@ kernel void main_cs(device uint *out [[buffer(0)]], uint tid [[thread_position_i
     outcome.unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// The detile scratch pool keeps a buffer per slot as large as the largest
+/// upload it served. One no upload took for 2 s goes once the next upload
+/// comes: after a 64 MiB detile beside a small one, then 2.2 s idle, the
+/// next small detile leaves at least 48 MiB less allocated.
+#[test]
+fn idle_detile_scratch_is_released_on_the_next_upload() {
+    use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let Some(m) = bridge("idle_detile_scratch_is_released_on_the_next_upload") else { return };
+    let upload = |side: u32| {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: side,
+            height: side,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        let input = Memory::new(layout.size as usize);
+        let wrapped = m.wrap(input.at, input.len).expect("source buffer");
+        let tex = m
+            .texture(TextureArgs {
+                kind: texture::kind::TWO,
+                format: format::mtl::RGBA8_UNORM,
+                width: side.into(),
+                height: side.into(),
+                depth: 1,
+                levels: 1,
+                layers: 1,
+                samples: 1,
+                usage: 1,
+                storage: 2,
+                ..Default::default()
+            })
+            .expect("destination texture");
+        let (mut args, sub_base, _) = texture::build_gpu_detile_plan(&layout, tex.handle, side, side, false, 0, 0, 0, None)
+            .expect("gpu detile plan");
+        args.src_buf = wrapped.handle;
+        args.src_offset = sub_base as u64;
+        (input, wrapped, tex, args)
+    };
+    let run = |all: &[&stream::DetileUploadArgs]| {
+        let mut stream = Stream::default();
+        for args in all {
+            stream.detile_upload(args);
+            stream.barrier();
+        }
+        let serial = m.submit(&mut stream).expect("submit detiles");
+        assert!(m.wait(serial, Duration::from_secs(10)) >= serial);
+        assert_eq!(m.errors(), 0, "GPU detile failed");
+    };
+    let small = upload(128);
+    let large = upload(4096);
+    run(&[&small.3, &large.3]);
+    m.release(large.2.handle);
+    m.release(large.1.handle);
+    drop(large.0);
+    let before = m.current_allocated_bytes();
+    std::thread::sleep(Duration::from_millis(2200));
+    run(&[&small.3]);
+    let after = m.current_allocated_bytes();
+    assert!(
+        after + (48 << 20) <= before,
+        "allocated {} MiB before the idle upload, {} MiB after",
+        before >> 20,
+        after >> 20
+    );
+    m.release(small.2.handle);
+    m.release(small.1.handle);
+}
+
 #[test]
 fn gpu_detile_handles_more_than_sixteen_batches_in_one_submit() {
     use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle};
@@ -5891,6 +5965,9 @@ kernel void main_cs(
     let bv = m
         .buffer_view(wd.handle, 0, N as u64, format::mtl::R32_UINT, 4)
         .expect("R32_UINT texture_buffer view");
+    let bv2 = m
+        .buffer_view(wd.handle, 0, N as u64, format::mtl::R32_UINT, 4)
+        .expect("second R32_UINT texture_buffer view");
     unsafe {
         let views = heap.at.cast::<TestEntry>();
         views.add(0).write(TestEntry { gpu: 0, view: bv.resource_id, metadata: (N * 4) as u64 });
@@ -5898,6 +5975,7 @@ kernel void main_cs(
         views.add(2).write(TestEntry { gpu: wd.gpu + 0x10000, view: 0, metadata: (N * 4) as u64 });
         views.add(3).write(TestEntry { gpu: wd.gpu + 0x20000, view: 0, metadata: (N * 4) as u64 });
         views.add(4).write(TestEntry { gpu: wd.gpu + 0x30000, view: 0, metadata: (N * 4) as u64 });
+        views.add(5).write(TestEntry { gpu: 0, view: bv2.resource_id, metadata: (N * 4) as u64 });
     }
     let args = |a: u32, b: u32| -> [u8; 16] {
         let mut out = [0u8; 16];
@@ -5974,9 +6052,44 @@ kernel void main_cs(
             assert_eq!(dwords[0x10000 / 4 + i], tag4 | i as u32, "iter {iter} case 4a (typed->inline_copy) at {i}");
             assert_eq!(dwords[0x20000 / 4 + i], tag5 | i as u32, "iter {iter} case 4b (typed->tex_only->typed) at {i}");
         }
+
+        // 5. Resource-narrowed typed-buffer barriers (#252): naming both the backing
+        //    MTLBuffer and all live MTLTextureTypeTextureBuffer views in
+        //    `memoryBarrierWithResources` must order typed->plain, typed->other-typed-view,
+        //    and plain->typed without falling back to a full compute scope barrier.
+        let tag6 = base | 0x770000;
+        let tag7 = base | 0x880000;
+        let mut s3 = Stream::default();
+        // Prime caches on plain + both typed views inside the same encoder.
+        s3.dispatch_with_flags(p_pr.handle, p_pr.threads, (wh.handle, ws.handle), &args(1, 2), GROUPS, f_pr);
+        s3.dispatch_with_flags(p_tr.handle, p_tr.threads, (wh.handle, ws.handle), &args(5, 3), GROUPS, f_tr);
+        s3.barrier();
+        // 5a: typed write (bv) -> resource barrier [wd, bv, bv2] -> plain read + bv2 read.
+        s3.dispatch_with_flags(p_tw.handle, p_tw.threads, (wh.handle, ws.handle), &args(0, tag6), GROUPS, f_tw);
+        s3.barrier_resources(
+            Stream::BARRIER_SCOPE_BUF_ONLY_BIT | Stream::BARRIER_TYPED_TEX_BIT,
+            &[wd.handle, bv.handle, bv2.handle],
+        );
+        s3.dispatch_with_flags(p_pr.handle, p_pr.threads, (wh.handle, ws.handle), &args(1, 2), GROUPS, f_pr);
+        s3.dispatch_with_flags(p_tr.handle, p_tr.threads, (wh.handle, ws.handle), &args(5, 3), GROUPS, f_tr);
+        s3.barrier();
+        // 5b: plain write (wd) -> resource barrier [wd, bv, bv2] -> bv2 read.
+        s3.dispatch_with_flags(p_pw.handle, p_pw.threads, (wh.handle, ws.handle), &args(1, tag7), GROUPS, f_pw);
+        s3.barrier_resources(
+            Stream::BARRIER_SCOPE_BUF_ONLY_BIT | Stream::BARRIER_TYPED_TEX_BIT,
+            &[wd.handle, bv.handle, bv2.handle],
+        );
+        s3.dispatch_with_flags(p_tr.handle, p_tr.threads, (wh.handle, ws.handle), &args(5, 4), GROUPS, f_tr);
+        let serial3 = m.submit(&mut s3).expect("submit part 3");
+        assert!(m.wait(serial3, Duration::from_secs(5)) >= serial3, "GPU did not finish part 3");
+        for i in 0..N {
+            assert_eq!(dwords[0x10000 / 4 + i], tag6 | i as u32, "iter {iter} case 5a (typed->res_bar->plain) at {i}");
+            assert_eq!(dwords[0x20000 / 4 + i], tag6 | i as u32, "iter {iter} case 5a (typed->res_bar->bv2) at {i}");
+            assert_eq!(dwords[0x30000 / 4 + i], tag7 | i as u32, "iter {iter} case 5b (plain->res_bar->bv2) at {i}");
+        }
     }
     assert_eq!(m.errors(), errors_before, "typed-buffer barrier regression test produced GPU errors");
-    for h in [wh.handle, ws.handle, wd.handle, bv.handle, p_tw.handle, p_tr.handle, p_pw.handle, p_pr.handle] {
+    for h in [wh.handle, ws.handle, wd.handle, bv.handle, bv2.handle, p_tw.handle, p_tr.handle, p_pw.handle, p_pr.handle] {
         m.release(h);
     }
 }
@@ -6752,4 +6865,75 @@ kernel void main_cs(
     for h in [p_gen.handle, p_spec.handle, out_a.handle, out_b.handle, heap.handle, samplers.handle] {
         m.release(h);
     }
+}
+
+#[test]
+fn a_physical_section_takes_ram_only_for_the_pages_written() {
+    let Some(m) = bridge("a_physical_section_takes_ram_only_for_the_pages_written") else { return };
+    let Some(before) = m.footprint_bytes() else { return };
+    const LEN: usize = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    const VIEW: usize = 64 << 10;
+    let heap = crate::alias::MetalPhysicalHeap::new(LEN).expect("MetalPhysicalHeap::new");
+    // Resident, as the first GPU use of any of its slices makes it: that
+    // alone must not take the section's RAM.
+    m.set_resident(heap.slice(0).0, true);
+    let made = m.footprint_bytes().expect("footprint");
+    assert!(made.saturating_sub(before) < 128 * MIB, "a fresh resident 1 GiB section took {} MiB", (made - before) / MIB);
+
+    // A title view remapped onto pages nothing wrote yet shares them.
+    let view = Memory::new(VIEW);
+    let far = LEN - VIEW;
+    // SAFETY: `view` owns its range; the section outlives the remap.
+    assert!(unsafe { heap.alias_view(view.at as usize, far, VIEW) }, "alias_view failed");
+    assert_eq!(&view.bytes()[..64], &[0u8; 64]);
+    view.bytes()[..64].fill(0x5A);
+
+    // The GPU reads unwritten pages as zero and sees the view's writes.
+    let readback = m.new_buffer(128).expect("readback buffer");
+    let (handle, _, _) = heap.slice(0);
+    let mut s = Stream::default();
+    s.copy((handle, (LEN / 2) as u64), (readback.handle, 0), 64);
+    s.copy((handle, far as u64), (readback.handle, 64), 64);
+    let ser = m.submit(&mut s).expect("submit");
+    assert!(m.wait(ser, Duration::from_secs(5)) >= ser, "GPU copy did not finish");
+    let mut got = [0u8; 128];
+    // SAFETY: the copy finished above.
+    unsafe { std::ptr::copy_nonoverlapping(readback.cpu as *const u8, got.as_mut_ptr(), 128) };
+    m.release(readback.handle);
+    assert_eq!(&got[..64], &[0u8; 64], "an unwritten page read non-zero");
+    assert_eq!(&got[64..], &[0x5Au8; 64], "the GPU missed a write through the view");
+
+    // Writing pages is what takes RAM.
+    // SAFETY: `heap` owns `LEN` bytes at `cpu_address()`.
+    unsafe { std::ptr::write_bytes(heap.cpu_address() as *mut u8, 1, 256 << 20) };
+    let written = m.footprint_bytes().expect("footprint");
+    assert!(written.saturating_sub(made) >= 192 * MIB, "writing 256 MiB grew the footprint by {} MiB", (written - made) / MIB);
+    // SAFETY: `view` owns its range, 64 KiB aligned.
+    assert!(unsafe { crate::alias::metal_detach_view(view.at as usize, VIEW) });
+}
+
+#[test]
+fn the_memory_budget_leaves_out_memory_wrapped_without_a_copy() {
+    let Some(m) = bridge("the_memory_budget_leaves_out_memory_wrapped_without_a_copy") else { return };
+    let Some((owned0, _)) = m.pressure_bytes() else { return };
+    const GIB: usize = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    let alloc0 = m.current_allocated_bytes();
+
+    let title = Memory::new(GIB);
+    let wrap = m.wrap(title.at, GIB).expect("wrap");
+    let section = crate::alias::MetalPhysicalHeap::new(GIB).expect("MetalPhysicalHeap::new");
+    let (owned1, _) = m.pressure_bytes().expect("pressure bytes");
+    let alloc1 = m.current_allocated_bytes();
+    assert!(alloc1.saturating_sub(alloc0) >= 2 * GIB as u64 - 64 * MIB, "the device counted {} MiB", (alloc1 - alloc0) / MIB);
+    assert!(owned1.saturating_sub(owned0) < 64 * MIB, "the budget counted {} MiB of wrapped memory", (owned1 - owned0) / MIB);
+
+    let own = m.new_buffer(256 << 20).expect("buffer");
+    let (owned2, _) = m.pressure_bytes().expect("pressure bytes");
+    assert!(owned2.saturating_sub(owned1) >= 256 * MIB, "the budget missed our own buffer: {} MiB", (owned2 - owned1) / MIB);
+
+    m.release(own.handle);
+    m.release(wrap.handle);
+    drop(section);
 }

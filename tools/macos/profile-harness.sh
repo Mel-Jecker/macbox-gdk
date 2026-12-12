@@ -78,7 +78,7 @@ def parse_run_log(path):
                 if rec:
                     data["gpu_ms"].append(rec)
             elif "macbox_metal: color_ms/frame" in line and data["gpu_ms"]:
-                for key, value in parse_kv_floats(line).items():
+                for key, value in number_fields(line).items():
                     data["gpu_ms"][-1]["color_" + key] = value
             elif "macbox_metal: stats/frame" in line:
                 rec = {}
@@ -439,7 +439,12 @@ cleanup() {
     fi
     if [ -n "$RUN_PID" ] && kill -0 "$RUN_PID" 2>/dev/null; then
         kill -TERM "$RUN_PID" 2>/dev/null || true
-        sleep 1
+        # Give macbox_metal teardown time to drain and end residency cleanly so
+        # AGXDeviceUserClient is not left wedged in ?E by a premature SIGKILL.
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "$RUN_PID" 2>/dev/null || break
+            sleep 1
+        done
         if kill -0 "$RUN_PID" 2>/dev/null; then
             # A hung launcher must not leak into the next sequential profile.
             kill -KILL "$RUN_PID" 2>/dev/null || true

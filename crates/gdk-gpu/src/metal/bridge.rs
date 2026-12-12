@@ -20,7 +20,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 39;
+pub(crate) const ABI: u64 = 40;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +59,7 @@ pub(crate) enum Call {
     VmDetach = 28,
     HostMemory = 29,
     RumbleGamepad = 30,
+    GamepadEffect = 31,
 }
 
 /// Request to drain/unblock Metal queues and end residency before process exit
@@ -135,7 +136,9 @@ pub(crate) struct ThreadQosArgs {
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct MlockOpArgs {
-    /// `0` = lock `[va, va + len)`, `1` = unlock `[va, va + len)`, `2` = stats.
+    /// `0` = lock `[va, va + len)`, `1` = unlock `[va, va + len)`, `2` = stats,
+    /// `3` = the device's allocated size, `4` = the process's physical
+    /// footprint (both in `budget_bytes`).
     pub(crate) op: u64,
     pub(crate) va: u64,
     pub(crate) len: u64,
@@ -276,6 +279,16 @@ pub(crate) struct RumbleGamepadArgs {
     pub(crate) native: u64,
 }
 
+/// A native controller's adaptive trigger or light (`gamepad_effect`), and
+/// whether any connected controller has that part.
+#[repr(C)]
+pub(crate) struct GamepadEffectArgs {
+    pub(crate) target: u64,
+    pub(crate) kind: u64,
+    pub(crate) native: u64,
+    pub(crate) v: [f64; 12],
+}
+
 /// Accumulated native AppKit relative mouse input (`poll_mouse`).
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
@@ -294,6 +307,10 @@ pub(crate) struct PollMouseArgs {
 pub(crate) struct NewBufferArgs {
     pub(crate) len: u64,
     /// Bit 0 (`1`): skip zero-filling reused heap memory (caller overwrites).
+    /// Bit 1 (`2`): left out of Metal's residency set until first GPU use.
+    /// Bit 2 (`4`): pages on demand (anonymous memory wrapped without a
+    /// copy), for large buffers filled gradually; the length must be a
+    /// multiple of 16 KiB.
     pub(crate) flags: u64,
     pub(crate) ok: u64,
     pub(crate) handle: u64,

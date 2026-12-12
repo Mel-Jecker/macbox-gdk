@@ -63,7 +63,10 @@ pub struct MacboxPluginApi {
 
 // SAFETY: `MacboxPluginApi` holds immutable pointers to static C strings and
 // thread-safe function pointers once constructed.
+// SAFETY: `MacboxPluginApi` only holds immutable C pointers and thread-safe function pointers
+// whose backing allocations live for the entire process lifetime in `LoadedPlugins`.
 unsafe impl Send for MacboxPluginApi {}
+// SAFETY: All function pointers and pointed-to strings in `MacboxPluginApi` are immutable and thread-safe.
 unsafe impl Sync for MacboxPluginApi {}
 
 /// Returns `false` when `MACBOX_PLUGINS` explicitly disables plugin loading.
@@ -83,10 +86,10 @@ pub fn resolve_plugins_root(
     if let Some(dir) = plugins_dir.filter(|p| !p.as_os_str().is_empty()) {
         return Some(dir.to_path_buf());
     }
-    if let Some(dir) = home_dir.filter(|p| !p.as_os_str().is_empty()) {
-        if dir.is_dir() {
-            return Some(dir.to_path_buf());
-        }
+    if let Some(dir) = home_dir.filter(|p| !p.as_os_str().is_empty())
+        && dir.is_dir()
+    {
+        return Some(dir.to_path_buf());
     }
     if let Some(home) = user_home.filter(|p| !p.as_os_str().is_empty()) {
         let candidate = home.join("macbox");
@@ -162,11 +165,13 @@ unsafe extern "C" fn abi_log(level: u32, plugin: *const c_char, msg: *const c_ch
     let plugin = if plugin.is_null() {
         "plugin"
     } else {
+        // SAFETY: C ABI caller guarantees a valid NUL-terminated string when non-null.
         unsafe { CStr::from_ptr(plugin) }.to_str().unwrap_or("plugin")
     };
     let msg = if msg.is_null() {
         ""
     } else {
+        // SAFETY: C ABI caller guarantees a valid NUL-terminated string when non-null.
         unsafe { CStr::from_ptr(msg) }.to_str().unwrap_or("<non-utf8>")
     };
     match level {
@@ -181,6 +186,7 @@ unsafe extern "C" fn abi_overlay_register(name: *const c_char) -> u64 {
     let name = if name.is_null() {
         "plugin"
     } else {
+        // SAFETY: C ABI caller guarantees a valid NUL-terminated string when non-null.
         unsafe { CStr::from_ptr(name) }.to_str().unwrap_or("plugin")
     };
     gdk_gpu::plugin_overlay::register(name)
@@ -209,6 +215,7 @@ unsafe extern "C" fn abi_overlay_text(
     if text.is_null() {
         return;
     }
+    // SAFETY: C ABI caller guarantees `text` is a valid NUL-terminated string (non-null checked above).
     if let Ok(s) = unsafe { CStr::from_ptr(text) }.to_str() {
         gdk_gpu::plugin_overlay::draw_text(handle, x, y, s, rgba, scale);
     }
@@ -239,6 +246,7 @@ unsafe extern "C" fn abi_overlay_blit_rgba(
     if total > 4096 * 4096 * 4 {
         return;
     }
+    // SAFETY: C ABI caller guarantees `rgba_pixels` points to at least `total` readable bytes.
     let pixels = unsafe { std::slice::from_raw_parts(rgba_pixels, total) };
     gdk_gpu::plugin_overlay::blit_rgba(handle, w, h, pixels, stride_bytes);
 }
@@ -250,9 +258,11 @@ unsafe extern "C" fn abi_overlay_commit(handle: u64) {
 unsafe extern "C" fn abi_overlay_get_size(out_w: *mut u32, out_h: *mut u32) {
     let (w, h) = gdk_gpu::plugin_overlay::drawable_size();
     if !out_w.is_null() {
+        // SAFETY: C ABI caller guarantees `out_w` is valid and aligned for writing when non-null.
         unsafe { *out_w = w };
     }
     if !out_h.is_null() {
+        // SAFETY: C ABI caller guarantees `out_h` is valid and aligned for writing when non-null.
         unsafe { *out_h = h };
     }
 }
@@ -303,9 +313,11 @@ impl LoadedPlugins {
             for entry in self.entries.drain(..).rev() {
                 if let Some(shutdown_fn) = entry.shutdown {
                     tracing::debug!(plugin = %entry.path.display(), "calling macbox_plugin_shutdown");
+                    // SAFETY: `shutdown_fn` was resolved from `macbox_plugin_shutdown` in this live module.
                     unsafe { shutdown_fn() };
                 }
                 if !entry.module.is_null() {
+                    // SAFETY: `entry.module` is a valid HMODULE returned by `LoadLibraryW` and freed once.
                     unsafe { FreeLibrary(entry.module) };
                 }
             }
@@ -398,23 +410,30 @@ pub fn load_and_init(
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 path.
         let module = unsafe { LoadLibraryW(wide.as_ptr()) };
         if module.is_null() {
+            // SAFETY: Win32 `GetLastError` is always safe to call after a failed Win32 API.
             let err = unsafe { GetLastError() };
             tracing::warn!(plugin = %dll.display(), win32_err = err, "LoadLibraryW failed");
             eprintln!("plugin         failed to load {} (Win32 error {err})", dll.display());
             continue;
         }
+        // SAFETY: `module` is a valid HMODULE and the export name is a NUL-terminated C string.
         let init_ptr = unsafe { GetProcAddress(module, c"macbox_plugin_init".as_ptr()) };
+        // SAFETY: `module` is a valid HMODULE and the export name is a NUL-terminated C string.
         let shutdown_ptr = unsafe { GetProcAddress(module, c"macbox_plugin_shutdown".as_ptr()) };
         let shutdown = if shutdown_ptr.is_null() {
             None
         } else {
+            // SAFETY: Plugin ABI defines `macbox_plugin_shutdown` as `extern "C" fn()`.
             Some(unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn()>(shutdown_ptr) })
         };
         if !init_ptr.is_null() {
+            // SAFETY: Plugin ABI defines `macbox_plugin_init` as `extern "C" fn(*const MacboxPluginApi)`.
             let init_fn: unsafe extern "C" fn(*const MacboxPluginApi) =
                 unsafe { std::mem::transmute(init_ptr) };
+            // SAFETY: `keepalive.api` remains pinned in `LoadedPlugins` for the plugin's lifetime.
             unsafe { init_fn(&keepalive.api as *const MacboxPluginApi) };
         }
         println!(
@@ -527,6 +546,7 @@ mod tests {
 
     #[test]
     fn abi_overlay_trampolines_round_trip() {
+        // SAFETY: All pointers passed below are valid NUL-terminated literals or local stack buffers.
         unsafe {
             abi_log(MACBOX_LOG_INFO, c"test".as_ptr(), c"hello".as_ptr());
             let mut w = 0u32;

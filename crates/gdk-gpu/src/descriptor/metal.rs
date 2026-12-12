@@ -224,8 +224,12 @@ const WRAP_CHUNK_SHIFT: usize = 10;
 #[derive(Default)]
 struct SlotMeta {
     wrap_id: u64,
+    buf_handle: u64,
     null_view: u64,
     missed_va: u64,
+    /// Console memory address of an unwritten render/depth/UAV target whose
+    /// SRV deferred `MTLTexture` allocation until a writer creates it.
+    lazy_target_mem: usize,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
     texback: Option<usize>,
@@ -263,6 +267,7 @@ struct CachedMetalView {
     stride_val: u32,
     null_view: u64,
     tex_root: u64,
+    buf_handle: u64,
     wrap_id: u64,
     owner: Option<Weak<crate::metal::texture::MetalTexture>>,
     texture: Option<Weak<crate::metal::texture::MetalTexture>>,
@@ -279,6 +284,7 @@ struct ResolvedCachedView {
     stride_val: u32,
     null_view: u64,
     tex_root: u64,
+    buf_handle: u64,
     wrap_id: u64,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
@@ -475,6 +481,7 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         stride_val: cached.stride_val,
         null_view: cached.null_view,
         tex_root: cached.tex_root,
+        buf_handle: cached.buf_handle,
         wrap_id: cached.wrap_id,
         texture,
         depth,
@@ -602,6 +609,9 @@ pub(crate) struct MetalHeap {
     slot_nulls: Box<[AtomicU64]>,
     /// Canonical root `MetalTexture::handle` for texture views in each slot (0 if none).
     slot_tex_root: Box<[AtomicU64]>,
+    /// Underlying Metal buffer `Handle` and title VA for non-typed buffer views in each slot (0 if none).
+    slot_buf_handle: Box<[AtomicU64]>,
+    slot_buf_va: Box<[AtomicU64]>,
     /// Per-chunk 8-entry lock-free cache of `wrap_id`s already registered in
     /// [`USES`] for `(self, chunk)` (`Release`-stored only after `USES` insert).
     chunk_seen: Box<[[AtomicU64; 8]]>,
@@ -699,6 +709,8 @@ impl MetalHeap {
             slot_wraps,
             slot_nulls,
             slot_tex_root: (0..count as usize).map(|_| AtomicU64::new(0)).collect(),
+            slot_buf_handle: (0..count as usize).map(|_| AtomicU64::new(0)).collect(),
+            slot_buf_va: (0..count as usize).map(|_| AtomicU64::new(0)).collect(),
             chunk_seen,
             slot_locks: (0..SLOT_LOCKS).map(|_| CachePadded::new(Mutex::new(HashMap::default()))).collect(),
             tex_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
@@ -783,20 +795,22 @@ impl MetalHeap {
         self.handle
     }
 
-    /// Lock-free resource identity for slot `index`: returns `(gpu_va, buf_bytes, tex_root)`.
-    /// Used by the compute barrier wave planner to detect buffer/texture hazards.
+    /// Lock-free resource identity for slot `index`: returns `(gpu_va, buf_bytes, tex_root, buf_handle, buf_va)`.
+    /// Used by the compute barrier wave planner to detect buffer/texture hazards and narrow barriers.
     #[inline]
-    pub(crate) fn slot_resource(&self, index: u32) -> (u64, u64, u64) {
+    pub(crate) fn slot_resource(&self, index: u32) -> (u64, u64, u64, u64, u64) {
         let idx = index as usize;
         if idx >= self.count as usize {
-            return (0, 0, 0);
+            return (0, 0, 0, 0, 0);
         }
         let tex_root = self.slot_tex_root[idx].load(Ordering::Relaxed);
+        let buf_handle = self.slot_buf_handle[idx].load(Ordering::Relaxed);
+        let buf_va = self.slot_buf_va[idx].load(Ordering::Relaxed);
         // SAFETY: `entries` holds `count` valid 24-byte `Entry` records for the lifetime of `self`.
         let e = unsafe { self.entries.add(idx).read_volatile() };
         let buf_size = e.metadata & 0xffff_ffff;
         let tex = if tex_root != 0 { tex_root } else if e.gpu == 0 { e.view } else { 0 };
-        (e.gpu, buf_size, tex)
+        (e.gpu, buf_size, tex, buf_handle, buf_va)
     }
 
     /// Number of descriptor slots in this heap twin.
@@ -1389,7 +1403,7 @@ impl MetalHeap {
                         crate::metal::memory::use_cached_inline_place(hit.place, hit.va, hit.size);
                         let (d, n) = self.store_inline_buffer_in_stripe(
                             &mut stripe, idx, key, hit.va, hit.size, hit.unordered, hit.entry,
-                            hit.place.wrap_id, hit.entry.view, 0, hit.words, hit.stride,
+                            hit.place.wrap_id, hit.place.handle, hit.entry.view, 0, hit.words, hit.stride,
                             epoch_before, &mut last_chunk_wrap, Some(&mut stripe_late),
                         );
                         if let Some(d) = d {
@@ -1653,6 +1667,10 @@ impl MetalHeap {
         } else {
             self.set_maybe_batched(index, unwritten_entry, false, old_tex.as_ref(), None, late_batch);
         }
+        if self.slot_buf_handle[idx_u].load(Ordering::Relaxed) != 0 {
+            self.slot_buf_handle[idx_u].store(0, Ordering::Relaxed);
+            self.slot_buf_va[idx_u].store(0, Ordering::Relaxed);
+        }
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write([0; 4]) };
@@ -1692,7 +1710,7 @@ impl MetalHeap {
         Option<(u64, u32)>,
     ) {
         pages::name_holding(va, size);
-        let (entry, wrap_id, null_view, missed_va) = match crate::metal::memory::translate_checked(va, size) {
+        let (entry, wrap_id, buf_handle, null_view, missed_va) = match crate::metal::memory::translate_checked(va, size) {
             Some((p, single)) => {
                 // Do not cache partial mappings, multi-wrap spans or stand-ins.
                 let complete = (p.left as u64) >= size;
@@ -1705,17 +1723,18 @@ impl MetalHeap {
                     };
                     INLINE_BUFFER_CACHE.with(|cache| cache.borrow_mut()[inline_buffer_cache_index(key)] = Some(hit));
                 }
-                (entry, p.wrap_id, stand, wait)
+                (entry, p.wrap_id, p.handle, stand, wait)
             }
             None => (
                 Entry { gpu: 0, view: stand, metadata: 0 },
+                0,
                 0,
                 if null_view_always_stand { stand } else { 0 },
                 va,
             ),
         };
         self.store_inline_buffer_in_stripe(
-            stripe, index, key, va, size, unordered, entry, wrap_id, null_view,
+            stripe, index, key, va, size, unordered, entry, wrap_id, buf_handle, null_view,
             missed_va, words, stride_val, epoch_before, last_chunk_wrap, late_batch,
         )
     }
@@ -1731,6 +1750,7 @@ impl MetalHeap {
         unordered: bool,
         entry: Entry,
         wrap_id: u64,
+        buf_handle: u64,
         null_view: u64,
         missed_va: u64,
         words: [u32; 4],
@@ -1782,6 +1802,8 @@ impl MetalHeap {
         if self.slot_tex_root[idx_u].load(Ordering::Relaxed) != 0 {
             self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         }
+        self.slot_buf_handle[idx_u].store(buf_handle, Ordering::Relaxed);
+        self.slot_buf_va[idx_u].store(if buf_handle != 0 { va } else { 0 }, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Release);
         let chunk = index >> WRAP_CHUNK_SHIFT;
@@ -1857,6 +1879,8 @@ impl MetalHeap {
         self.slot_nulls[idx_u].store(hit.null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(hit.wrap_id, Ordering::Release);
         self.slot_tex_root[idx_u].store(hit.tex_root, Ordering::Relaxed);
+        self.slot_buf_handle[idx_u].store(hit.buf_handle, Ordering::Relaxed);
+        self.slot_buf_va[idx_u].store(hit.buf_uav.map_or(0, |(va, _)| va), Ordering::Relaxed);
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (hit.wrap_id != 0 && !self.chunk_has_wrap(chunk, hit.wrap_id)).then_some((hit.wrap_id, chunk));
         let mut late = false;
@@ -1957,6 +1981,7 @@ impl MetalHeap {
         let had_tex = (flags & SLOT_TEX) != 0;
         let mut old_tex = None;
         let mut old_depth = None;
+        let target_epoch_before = crate::metal::texture::target_made_epoch();
         let mut meta = SlotMeta::default();
         let entry = match view.as_deref() {
             Some(v) => entry(v, self.sampler, &mut meta),
@@ -1983,6 +2008,7 @@ impl MetalHeap {
         let cached = if has_view
             && (kind == 0 || (kind == super::inline::PLACED && !self.sampler))
             && meta.missed_va == 0
+            && meta.lazy_target_mem == 0
             && new_texback.is_none()
             && (meta.cache_owner.is_some() || meta.cache_sampler || wrap_id != 0)
         {
@@ -1994,6 +2020,7 @@ impl MetalHeap {
                 stride_val,
                 null_view,
                 tex_root: meta.cache_owner.as_ref().map_or(0, |t| t.handle),
+                buf_handle: meta.buf_handle,
                 wrap_id,
                 owner: meta.cache_owner.as_ref().map(Arc::downgrade),
                 texture: new_tex.as_ref().map(Arc::downgrade),
@@ -2021,6 +2048,8 @@ impl MetalHeap {
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Release);
         self.slot_tex_root[idx_u].store(meta.cache_owner.as_ref().map_or(0, |t| t.handle), Ordering::Relaxed);
+        self.slot_buf_handle[idx_u].store(meta.buf_handle, Ordering::Relaxed);
+        self.slot_buf_va[idx_u].store(meta.buf_uav.map_or(0, |(va, _)| va), Ordering::Relaxed);
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (wrap_id != 0 && !self.chunk_has_wrap(chunk, wrap_id)).then_some((wrap_id, chunk));
         let mut late = false;
@@ -2091,6 +2120,20 @@ impl MetalHeap {
                 note_missed_slot(page, heap_addr, index);
                 crate::metal::memory::wrap_epoch() != epoch_before
                     && crate::metal::memory::translate(meta.missed_va, 1).is_some()
+            };
+            if retry_now {
+                self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
+                self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+                self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+            } else {
+                self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
+            }
+        } else if meta.lazy_target_mem != 0 {
+            let heap_addr = self as *const MetalHeap as usize;
+            let retry_now = {
+                note_lazy_target_slot(meta.lazy_target_mem, heap_addr, index);
+                crate::metal::texture::target_made_epoch() != target_epoch_before
+                    && crate::metal::texture::has_target_at(meta.lazy_target_mem)
             };
             if retry_now {
                 self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
@@ -2419,6 +2462,8 @@ fn forget_uses(wrap_id: u64) -> Vec<Arc<TypedView>> {
         for slot in first..last {
             if h.slot_wraps[slot].load(Ordering::Acquire) == wrap_id {
                 h.slot_wraps[slot].store(0, Ordering::Release);
+                h.slot_buf_handle[slot].store(0, Ordering::Relaxed);
+                h.slot_buf_va[slot].store(0, Ordering::Relaxed);
                 h.keys[slot].store(FORGOTTEN_KEY, Ordering::Release);
                 if let Some(tv) = h.take_typed_slot(slot as u32) {
                     dropped.push(tv);
@@ -2534,6 +2579,7 @@ fn forget_late(heap: usize) {
 /// Records into `stream`, after the uploads it holds, the GPU's writes of
 /// the late entries: each slot's last. The staging memory to keep until
 /// the GPU ran it.
+#[cfg(test)]
 pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::metal::texture::Staging> {
     if !HAS_LATE.load(Ordering::Acquire) {
         return None;
@@ -2563,7 +2609,8 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::meta
 }
 
 /// `MACBOX_TEX_SKIP_UNNAMED`: the late entries as they stand, taken before the
-/// drain's upload passes ([`take_late_skipping`] writes them after those passes).
+/// drain's upload passes ([`publish_late_entries`] or [`take_late_skipping`]
+/// writes them after those passes).
 pub(crate) fn take_late_entries() -> Vec<LateEntry> {
     if !HAS_LATE.load(Ordering::Acquire) {
         return Vec::new();
@@ -2571,6 +2618,34 @@ pub(crate) fn take_late_entries() -> Vec<LateEntry> {
     let mut q = LATE.lock().unwrap_or_else(|e| e.into_inner());
     HAS_LATE.store(false, Ordering::Release);
     std::mem::take(&mut *q)
+}
+
+/// Writes `late` (snapshotted by [`take_late_entries`] *before* the drain's
+/// upload passes) into `stream` after its uploads, guaranteeing no late
+/// descriptor published concurrently during Rayon detiling can ever precede
+/// its texture's upload.
+pub(crate) fn publish_late_entries(
+    late: Vec<LateEntry>,
+    stream: &mut crate::metal::Stream,
+) -> Option<crate::metal::texture::Staging> {
+    if late.is_empty() {
+        return None;
+    }
+    let heaps = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut heaps: HashMap<usize, Arc<MetalHeap>> = HashMap::default();
+        if let Some(live_map) = live.as_ref() {
+            for &(h, ..) in &late {
+                if !heaps.contains_key(&h)
+                    && let Some(arc) = live_map.get(&h).and_then(Weak::upgrade)
+                {
+                    heaps.insert(h, arc);
+                }
+            }
+        }
+        heaps
+    };
+    write_late(late, heaps, stream)
 }
 
 /// `MACBOX_TEX_SKIP_UNNAMED`: writes `late` (taken by [`take_late_entries`]
@@ -2796,6 +2871,83 @@ fn forget_missed_heap(heap: usize) {
     }
 }
 
+/// Descriptor slots holding a read-only SRV of a render/depth/UAV target that
+/// has not yet been allocated on Metal, keyed by console memory address.
+/// Woken by [`wake_lazy_target`] the instant a writer allocates that target.
+static LAZY_TARGET_WAITS: Mutex<Option<HashMap<usize, Vec<(usize, u32)>>>> = Mutex::new(None);
+static LAZY_TARGET_WAITS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn note_lazy_target_slot(mem: usize, heap: usize, slot: u32) {
+    if mem == 0 {
+        return;
+    }
+    let mut guard = LAZY_TARGET_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::default);
+    let list = map.entry(mem).or_default();
+    if !list.contains(&(heap, slot)) {
+        list.push((heap, slot));
+        LAZY_TARGET_WAITS_COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Wakes every descriptor slot that deferred an SRV of the render/depth/UAV
+/// target at console `mem`, forcing it to re-sync to the newly allocated texture.
+pub(crate) fn wake_lazy_target(mem: usize) {
+    if mem == 0 || LAZY_TARGET_WAITS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let woken = {
+        let mut guard = LAZY_TARGET_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_mut() else { return };
+        match map.remove(&mem) {
+            Some(list) => {
+                LAZY_TARGET_WAITS_COUNT.fetch_sub(list.len(), Ordering::Release);
+                list
+            }
+            None => return,
+        }
+    };
+    if woken.is_empty() {
+        return;
+    }
+    let heaps: HashMap<usize, Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
+    };
+    let mut by_heap: HashMap<usize, Vec<u32>> = HashMap::default();
+    for (heap, slot) in woken {
+        by_heap.entry(heap).or_default().push(slot);
+    }
+    for (heap, slots) in by_heap {
+        let Some(h) = heaps.get(&heap) else { continue };
+        for &slot in &slots {
+            if (slot as usize) < h.keys.len() {
+                h.keys[slot as usize].store(FORGOTTEN_KEY, Ordering::Release);
+            }
+        }
+        h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&slots);
+        h.forgotten_epoch.store(u64::MAX, Ordering::Release);
+    }
+}
+
+fn forget_lazy_target_heap(heap: usize) {
+    if LAZY_TARGET_WAITS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut guard = LAZY_TARGET_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else { return };
+    let mut removed = 0usize;
+    map.retain(|_, list| {
+        let before = list.len();
+        list.retain(|&(h, _)| h != heap);
+        removed += before - list.len();
+        !list.is_empty()
+    });
+    if removed > 0 {
+        LAZY_TARGET_WAITS_COUNT.fetch_sub(removed, Ordering::Release);
+    }
+}
+
 /// Tracks dim-11 hardware RT acceleration structure SRV slots across live
 /// descriptor heaps so TLAS header rebuilds refresh bound slots in place
 /// without waiting for the title to recreate the SRV.
@@ -2889,6 +3041,7 @@ impl Drop for MetalHeap {
         let self_addr = self as *const MetalHeap as usize;
         forget_rtas_heap(self_addr);
         forget_missed_heap(self_addr);
+        forget_lazy_target_heap(self_addr);
         forget_late(self_addr);
         for stripe in self.slot_locks.iter() {
             let textures = std::mem::take(&mut *stripe.lock().unwrap_or_else(|e| e.into_inner()));
@@ -3228,6 +3381,23 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
         }
     };
     let dxgi = desc.map_or(0, |d| d[0]);
+    // Defer `MTLTexture` allocation for SRV/UAV descriptors of unwritten
+    // render/depth/UAV targets (`MACBOX_LAZY_TARGETS=1`, default on). Until a
+    // writer (`OMSetRenderTargets`, `Clear*`, `CopyTextureRegion`, or a UAV
+    // state barrier) actually touches the target, binding a dimension-matched
+    // null stand-in avoids allocating ~1.5-2.2 GiB of unused targets up front;
+    // `wake_lazy_target` re-syncs all waiting slots the instant the target is
+    // materialized.
+    if crate::metal::texture::lazy_targets_enabled()
+        && let Some((mem, rd)) = crate::resource::texture_memory(resource)
+        && crate::metal::texture::is_target_desc(&rd)
+        && crate::metal::texture::existing_for_srv(resource, dxgi).is_none()
+    {
+        let fallback = null_view(desc, unordered);
+        meta.lazy_target_mem = mem as usize;
+        meta.null_view = fallback.view;
+        return Some(fallback);
+    }
     let t = if dxgi != 0 || srv_min_mip > 0 {
         crate::metal::texture::texture_for_srv(resource, dxgi, srv_min_mip)?
     } else {
@@ -3459,6 +3629,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
     let entry = match place {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
+            meta.buf_handle = p.handle;
             if typed.is_none() && (p.left as u64) < size {
                 // Cut short: re-mirror this slot when the rest arrives.
                 meta.missed_va = cut_waits_on(at + offset, size);
@@ -3614,6 +3785,12 @@ impl TypedView {
     pub(crate) fn view_handle(&self) -> Handle {
         self.view_handle
     }
+
+    /// The shadow buffer the view reads, 0 when it reads title memory directly.
+    #[inline]
+    pub(crate) fn shadow_buf_handle(&self) -> Handle {
+        self.buf_handle
+    }
 }
 
 static NEXT_SHADOW_ID: AtomicU64 = AtomicU64::new(1);
@@ -3765,9 +3942,10 @@ fn live_typed_range_add(va: u64, len: u64) {
     if va == 0 || len == 0 {
         return;
     }
+    let key = (va, len);
     let mut guard = LIVE_TYPED_RANGES.write().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::default);
-    let count = map.entry((va, len)).or_insert(0);
+    let count = map.entry(key).or_insert(0);
     if *count == 0 {
         LIVE_TYPED_COUNT.fetch_add(1, Ordering::Release);
     }
@@ -3778,11 +3956,12 @@ fn live_typed_range_sub(va: u64, len: u64) {
     if va == 0 || len == 0 {
         return;
     }
+    let key = (va, len);
     let mut guard = LIVE_TYPED_RANGES.write().unwrap_or_else(|e| e.into_inner());
     let Some(map) = guard.as_mut() else { return };
-    if let Some(count) = map.get_mut(&(va, len)) {
+    if let Some(count) = map.get_mut(&key) {
         if *count <= 1 {
-            map.remove(&(va, len));
+            map.remove(&key);
             LIVE_TYPED_COUNT.fetch_sub(1, Ordering::Release);
         } else {
             *count -= 1;
@@ -4521,6 +4700,7 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
     match crate::metal::memory::translate(address, size) {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
+            meta.buf_handle = p.handle;
             meta.null_view = view;
             if (p.left as u64) < size {
                 // Cut short: re-mirror this slot when the rest arrives.
@@ -4748,6 +4928,7 @@ mod tests {
             typed_view: None,
             buf_uav: None,
             tex_root: 0,
+            buf_handle: 0,
             wrap_id: 0,
             fmip: None,
         };
@@ -4790,6 +4971,7 @@ mod tests {
             typed_view: None,
             buf_uav: None,
             tex_root: 0,
+            buf_handle: 0,
             wrap_id: wid,
             fmip: None,
         };
@@ -5638,7 +5820,9 @@ mod tests {
         let before = test_hashes(&t);
         drain((1 << 43) + 4);
         assert_eq!(test_changed(&t, &before), [3], "off: uploaded in that drain (planned after the naming)");
-        assert!(!queued(4), "off: the entry made during the drain is written in it");
+        assert!(queued(4), "off: the entry made during the drain waits for the next drain so it never precedes its upload");
+        drain((1 << 43) + 5);
+        assert!(!queued(4), "off: published cleanly on the following drain");
         assert_eq!((fm::get(C::Late), fm::get(C::LateUnup)), (late0 + 1, unup0));
         test_done(&t);
         fm::force_skip(None);

@@ -32,6 +32,50 @@ Measured on an Apple M4 Pro (24 GiB unified memory, `balanced` preset, warm shad
 4. **Stability gate — Intermittent `kIOGPUCommandBufferCallbackErrorPageFault` (Issue `#94`):**
    - Still observed intermittently on macOS 27.2.1; a second fault in quick succession causes macOS to revoke GPU submissions for the process. Any new optimization must maintain `gpu_errors == 0`.
 
+### What the GPU waits on (hardware counters)
+
+Measured on an Apple M4 Pro (20-core GPU, 48 GiB), `balanced` preset, Series S profile, 1280x720 rendered and upscaled to 1080p, about 45-51 ms of GPU time a frame. Instruments, Metal System Trace with the GPU counter set "Performance Limiters", 4.5 s in a static indoor scene, averaged over busy samples:
+
+| Counter | Compute phases | Fragment phases |
+|---|---:|---:|
+| Last Level Cache Limiter | `87%` | `79%` |
+| MMU Limiter | `50%` | `40%` |
+| ALU Utilization | `21%` | `15%` |
+| F32 Limiter | `14%` | `11%` |
+| Integer and Conditional Limiter | `36%` | `22%` |
+| Compute Shader Launch Limiter | `41%` | — |
+| Total Occupancy (scheduler target) | `30%` (`60%`) | `27%` (`76%`) |
+| Register L1 read / write | `134` / `145` GB/s | `45` / `51` GB/s |
+| Stack L1 read / write | `57` / `34` GB/s | `71` / `65` GB/s |
+| Buffer L1 read | `33` GB/s | `21` GB/s |
+| DRAM bandwidth (`GPU Bandwidth`) | `75` GB/s | `65` GB/s |
+
+- **The GPU waits on the memory hierarchy, not on arithmetic.** The ALUs run at about a fifth of their capacity, while traffic between the cores' L1 and the last level cache (about 250-300 GB/s) is the limit. DRAM bandwidth is far from its limit.
+- **Most of that traffic is registers and stack, not the title's data.** About 40% of L1 traffic is register spill and fill (registers live in L1 on Apple GPUs) and stack (per-thread local memory: spilled values and locally indexed arrays). Buffer reads are about 30 GB/s, texture reads limit at only 2-4%.
+- **Occupancy is low** (`27-30%` against a scheduler target of `60-76%`), which fits high register use.
+- **Integer work and compute launches are high:** integer and conditional instructions limit at `36%` in compute (address and descriptor arithmetic, lane masks), and launches limit at `41%`. Most compute time sits in pipelines with 32-thread groups.
+- So the next GPU wins are in the translated shaders' register pressure and stack use (Phase 2B), not in barriers or encoder splits. Neither the indirect-dispatch encoder split (`107` splits a frame, replaced by an in-encoder barrier) nor turning #80's typed barrier domains off changed GPU time measurably in in-session A/B runs.
+- The wave64 cross-half exchange through threadgroup memory (`MACBOX_HALVES_EXCHANGE`) costs about `3 ms` of compute a frame, but turning it off breaks lighting and shadows. The pipelines with threadgroup memory keep their time without it: that memory is the title's own.
+
+### Register use of the most expensive compute shaders
+
+Measured on the same title and scene, with `--stats 3`. Compute time spreads over about 600 pipelines. The most expensive single pipeline takes about `1.8 ms` a frame, and the 20 most expensive together about `15 ms` of `42 ms` compute. Their translated code, compiled for the M1 generation (the method is in section 5), shows:
+
+| Measure | Result |
+|---|---|
+| Pipelines at the register limit (`r123`) | 9 of 20, 8 of them with spill instructions |
+| Spill instructions, largest shaders | `1,300-1,900` each, 5 shaders |
+| Compare-and-select instructions | `25-45%` of all instructions |
+| Float multiply and add | `2-27%` of all instructions |
+
+- **Four of the five heaviest spillers are one large shader in four variants** (about 17k console instructions, 450 branches, 140 texture samples). On the console it already uses all 128 VGPRs, so it spills on Apple GPUs however it is translated.
+- **Where the selects come from**, in the DXIL of the 20 shaders after optimization (68k selects): the zero test of `v_mul_legacy_f32` `27%`, writes under a guard (EXEC narrowed inside a block) `20%`, lane masks rebuilt as booleans `14%`, `v_cndmask_b32` itself `7.5%`, exact min/max and denormal flush about `7%`.
+- **Experiments that did not pay off:**
+  - A plain multiply for `v_mul_legacy_f32` is not exact where `0 × Inf` or `0 × NaN` occurs. It made two shaders 13 times slower (NaN loop conditions run to the loop limit) and shadows flicker. All other pipelines kept their time: the exact form costs almost nothing.
+  - Simplifying `v_cndmask_b32` masks with the block's reach condition: `-0.9%` instructions, spills unchanged.
+  - Guarded writes without any merge (an upper bound, with wrong results): spills `-16%` over the 20 shaders, almost all of it in one shader of about `0.7 ms` a frame. Merging once per register at the end of a guarded run instead of once per write would cut the merges from about 15.9k to 9.4k, a gain of tenths of a millisecond.
+- So these shaders hold no large translation overhead. The register pressure that the counters show is mostly the title's own.
+
 ---
 
 ## 2. Phased Optimization Plan
@@ -144,6 +188,27 @@ sh tools/macos/bench-scenes.sh --scenes /path/outside/repo/scenes --data-dir /pa
 ```
 
 Run each build the same way and compare the tables. Average FPS hides camera cuts and streaming, so also look at `worst ms` and `stalls >100ms`. Runs of one scene can disagree (one runs with a much slower GPU wall for the same draws+mesh), so compare only runs that agree with their repeats.
+
+Separate runs can disagree by a few fps because the GPU clock drops when the thermal pressure level reaches "heavy". Compare at equal `HEAT`, and alternate the builds or variants run by run.
+
+To see what limits the GPU, record a few seconds with Instruments ("Metal System Trace", recording target "All Processes", GPU counter set "Performance Limiters"), save the trace, and read its counters without the GUI:
+
+```sh
+xcrun xctrace export --input run.trace --toc
+xcrun xctrace export --input run.trace \
+  --xpath '/trace-toc/run[@number="1"]/data/table[@schema="gpu-counter-value"]' > counters.xml
+```
+
+To see the register use and spills of translated compute shaders without running the title:
+
+1. Translate the shader containers and keep the DXIL: `MACBOX_EMIT_DUMP=<dir> sh tools/macos/run.sh translate --list <containers>`.
+2. Convert each DXIL file to a metallib with `libmetalirconverter.dylib` from the D3DMetal framework. The library is x86_64 only, so build the converting tool with `-arch x86_64`.
+3. Compile the metallib for the M1 generation: `xcrun metal-tt -arch applegpu_g13g -o shader.bin pipeline.mtlp-json shader.metallib`, where the `.mtlp-json` file names the compute function.
+4. Disassemble `shader.bin` with the open-source `applegpu` disassembler (`compiler_explorer.py`), and count the highest register, the spill instructions and the instruction mix.
+
+The disassembler knows only the M1 instruction set, so the counts are relative. Compare two translations of the same shaders with them, not absolute numbers. Metal's `maxTotalThreadsPerThreadgroup` is no register measure here: the converter fixes it to the shader's group size.
+
+The counter names are in the `gpu-counter-info` table. Do not profile a captured `.gputrace` of a full frame in Xcode on a machine near its memory limit: the replay can hang the GPU.
 
 **Acceptance criteria for merging a performance change:**
 - All unit, clippy, policy, and live `test-metal.sh` checks pass (`0` failures, `0` skips).

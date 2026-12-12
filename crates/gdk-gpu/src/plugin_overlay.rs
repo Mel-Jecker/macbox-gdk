@@ -244,6 +244,7 @@ fn blend_pixel(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: u8) {
     dst[3] = out_a.min(255) as u8;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn raster_rect(buf: &mut [u8], cw: u32, ch: u32, x: f32, y: f32, rw: f32, rh: f32, rgba: u32) {
     let x0 = (x.floor() as i64).clamp(0, cw as i64) as u32;
     let y0 = (y.floor() as i64).clamp(0, ch as i64) as u32;
@@ -336,6 +337,7 @@ fn glyph_5x7(ch: u8) -> [u8; 7] {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn raster_text(buf: &mut [u8], cw: u32, ch: u32, x: f32, y: f32, text: &str, rgba: u32, scale: f32) {
     let step = (scale.round() as u32).max(1);
     let mut cx = x;

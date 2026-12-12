@@ -270,6 +270,8 @@ d MACBOX_INPUT_LATCH 1
 d MACBOX_INPUT_REFOCUS 1
 d MACBOX_KEYMAP pc
 d MACBOX_TEXTURE_BACK 1
+d MACBOX_METAL_OPT_CB_STORES 1
+d MACBOX_METAL_BUFFER_CACHE 1
 # Decommit freed mimalloc arenas promptly under Wine so multi-thread bursts
 # (shader translation, descriptor sync, streaming) do not retain gigabytes of
 # cold swapped-out Untagged segments over long sessions.
@@ -343,6 +345,30 @@ while [ "$i" -lt "$count" ]; do
     fi
 done
 
+# Enable macOS Game Mode for the duration of this run (opt-out: MACBOX_GAME_MODE=0)
+# when `gamepolicyctl` is available and the user's policy is currently `automatic`,
+# restoring `auto` cleanly when the last session exits.
+GAMEPOLICYCTL=""
+GAME_MODE_SET=0
+if [ "${MACBOX_GAME_MODE:-1}" != 0 ]; then
+    for cand in \
+        "$(command -v gamepolicyctl 2>/dev/null || true)" \
+        /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl \
+        /Library/Developer/CommandLineTools/usr/bin/gamepolicyctl
+    do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then
+            GAMEPOLICYCTL="$cand"
+            break
+        fi
+    done
+    if [ -n "$GAMEPOLICYCTL" ] \
+        && "$GAMEPOLICYCTL" game-mode status 2>/dev/null | grep -qi 'policy is currently automatic'; then
+        if "$GAMEPOLICYCTL" game-mode set on >/dev/null 2>&1; then
+            GAME_MODE_SET=1
+        fi
+    fi
+fi
+
 # Wine keeps its server and the prefix's service processes (winedevice.exe)
 # running after the title has ended. Shut this prefix down when gdk-run
 # exits, also on Ctrl-C, SIGTERM or SIGHUP, unless another run of this
@@ -352,8 +378,22 @@ WINESERVER="$(dirname "$WINE")/wineserver"
 SESSIONS="$WINEPREFIX/.macbox-sessions"
 mkdir -p "$SESSIONS"
 : > "$SESSIONS/$$"
+WINE_PID=""
 end_prefix() {
     trap - EXIT INT TERM HUP
+    # Ask the title's Wine process to exit cleanly FIRST so macbox_metal's
+    # signal teardown drains in-flight command buffers, bumps MTLSharedEvents,
+    # and ends MTLResidencySets BEFORE wineserver -k sends SIGKILL. Hard-killing
+    # a process with active Metal residency/events wedges AGXDeviceUserClient in
+    # uninterruptible ?E (ghost GPU memory until reboot) on macOS 27.
+    if [ -n "$WINE_PID" ] && kill -0 "$WINE_PID" 2> /dev/null; then
+        kill -TERM "$WINE_PID" 2> /dev/null || true
+        wtries=0
+        while kill -0 "$WINE_PID" 2> /dev/null && [ "$wtries" -lt 60 ]; do
+            sleep 0.1
+            wtries=$((wtries + 1))
+        done
+    fi
     rm -f "$SESSIONS/$$"
     for session in "$SESSIONS"/*; do
         [ -e "$session" ] || continue
@@ -362,6 +402,9 @@ end_prefix() {
         kill -0 "${session##*/}" 2> /dev/null && return 0
         rm -f "$session"
     done
+    if [ "$GAME_MODE_SET" = 1 ] && [ -n "$GAMEPOLICYCTL" ]; then
+        "$GAMEPOLICYCTL" game-mode set auto >/dev/null 2>&1 || true
+    fi
     [ -x "$WINESERVER" ] || return 0
     "$WINESERVER" -k 2> /dev/null || true
     # Wait up to 10 s for the server to be gone.
@@ -388,6 +431,8 @@ if [ "${MACBOX_TASKPOLICY:-1}" != 0 ] && [ -x /usr/sbin/taskpolicy ]; then
 else
     "$WINE" "$target_dir/$TARGET/release/gdk-run.exe" "$@" <&0 &
 fi
+WINE_PID=$!
 status=0
-wait $! || status=$?
+wait "$WINE_PID" || status=$?
+WINE_PID=""
 exit "$status"

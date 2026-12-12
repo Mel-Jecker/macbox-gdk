@@ -208,7 +208,7 @@ static NTSTATUS submit(void *p)
         u64 st_icb_slots = 0, st_icb_batches = 0, st_mesh_calls = 0, st_mesh_single = 0;
         u64 st_bc = 0, st_bc_imp = 0, st_bc_narrow = 0, st_bc_res = 0, st_bc_skip = 0, st_br = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_r_ns = 0, st_rw_ns = 0, st_rr_ns = 0, st_extra_cbs = 0;
         u64 pass_w = 0, pass_h = 0;
-        int depth_scratch_dirty = 0, cb_encoded = 0;
+        int depth_scratch_dirty = 0, cb_encoded = 0, cb_wrote_buf_since_cut = 0;
         static int res_barrier = -1;
         if (res_barrier < 0) {
             const char *v = getenv("MACBOX_METAL_RES_BARRIER");
@@ -482,6 +482,7 @@ static NTSTATUS submit(void *p)
             } \
             commands = nil; \
             cb_encoded = 0; \
+            cb_wrote_buf_since_cut = 0; \
             cb_fence_armed = 0; \
             rfence_armed = 0; \
             render_barrier_pending = 0; \
@@ -503,6 +504,7 @@ static NTSTATUS submit(void *p)
             commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:post-mfx", (unsigned long long)(last_serial + 1)] : nil); \
             WAIT_FOR_MFX_DEPS(commands); \
             cb_encoded = 0; \
+            cb_wrote_buf_since_cut = 0; \
             cb_fence_armed = 0; \
             rfence_armed = 0; \
             render_barrier_pending = 0; \
@@ -707,7 +709,7 @@ static NTSTATUS submit(void *p)
                     // commit the producer on this queue before encoding the indirect fetch.
                     // Only after an indirect-argument barrier: a run of indirect
                     // dispatches behind one barrier commits once, not once each.
-                    if (indirect_compute_cut && ind_cut_barrier && cb_encoded && o[1]) {
+                    if (indirect_compute_cut && ind_cut_barrier && cb_wrote_buf_since_cut && cb_encoded && o[1]) {
                         ind_cut_barrier = 0;
                         FLUSH_PRE_MFX();
                         // No event waits here (unlike after MetalFX): those drain the GPU on
@@ -716,6 +718,7 @@ static NTSTATUS submit(void *p)
                         // next encoder's work after theirs.
                         commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:indirect", (unsigned long long)(last_serial + 1)] : nil);
                         cb_encoded = 0;
+                        cb_wrote_buf_since_cut = 0;
                         cb_fence_armed = 1;
                         rfence_armed = 1;
                     }
@@ -760,11 +763,12 @@ static NTSTATUS submit(void *p)
                                       | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0)
                                       | ((header & K_DISPATCH_WRITE_TYPED) ? 5 : 0);
                             compute_dirty |= wmask;
-                            if (wmask & 1) buf_wrote_since_tex_bar = 1;
+                            if (wmask & 1) { buf_wrote_since_tex_bar = 1; cb_wrote_buf_since_cut = 1; }
                             if (wmask) compute_wrote_since_enc = 1;
                         } else {
                             compute_dirty = 7;
                             buf_wrote_since_tex_bar = 1;
+                            cb_wrote_buf_since_cut = 1;
                             compute_wrote_since_enc = 1;
                         }
                         break;
@@ -891,11 +895,12 @@ static NTSTATUS submit(void *p)
                                   | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0)
                                   | ((header & K_DISPATCH_WRITE_TYPED) ? 5 : 0);
                         compute_dirty |= wmask;
-                        if (wmask & 1) buf_wrote_since_tex_bar = 1;
+                        if (wmask & 1) { buf_wrote_since_tex_bar = 1; cb_wrote_buf_since_cut = 1; }
                         if (wmask) compute_wrote_since_enc = 1;
                     } else {
                         compute_dirty = 7;
                         buf_wrote_since_tex_bar = 1;
+                        cb_wrote_buf_since_cut = 1;
                         compute_wrote_since_enc = 1;
                     }
                     break;
@@ -1058,16 +1063,17 @@ static NTSTATUS submit(void *p)
                               | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0)
                               | ((header & K_DISPATCH_WRITE_TYPED) ? 5 : 0);
                     compute_dirty |= wmask;
-                    if (wmask & 1) buf_wrote_since_tex_bar = 1;
+                    if (wmask & 1) { buf_wrote_since_tex_bar = 1; cb_wrote_buf_since_cut = 1; }
                     if (wmask) compute_wrote_since_enc = 1;
                 } else {
                     compute_dirty = 7;
                     buf_wrote_since_tex_bar = 1;
+                    cb_wrote_buf_since_cut = 1;
                     compute_wrote_since_enc = 1;
                 }
                 break;
             case K_BARRIER: {
-                if (!(header & K_BARRIER_NO_IND)) ind_cut_barrier = 1;
+                if (!(header & K_BARRIER_NO_IND) && cb_wrote_buf_since_cut) ind_cut_barrier = 1;
                 if (compute && compute_dirty) {
                     u64 covered = compute_fence_run(w + at, a->words - at, direct_ind_c,
                         compute_wrote_since_enc, ind_c_saw_barrier, clamped_at || rect_offs);
@@ -1115,7 +1121,12 @@ static NTSTATUS submit(void *p)
                             st_bc_skip++;
                         }
                     } else if (header & K_BARRIER_SCOPE_BUF_ONLY) {
-                        if (compute_dirty & 4) {
+                        if (n_res && (header & K_BARRIER_TYPED_TEX)) {
+                            // Planner explicitly resolved both the backing MTLBuffer(s) and all
+                            // live overlapping MTLTextureTypeTextureBuffer views into `bres`.
+                            rbar_scope = (compute_dirty & 4) ? 3 : 1;
+                            compute_dirty &= ~4;
+                        } else if (compute_dirty & 4) {
                             // A prior typed-buffer UAV wrote via the texture cache: flush both
                             // caches unconditionally even if `K_BARRIER_TYPED_TEX` was missed at
                             // command-list recording time before `sync_heaps()` materialized the view.
@@ -1149,11 +1160,12 @@ static NTSTATUS submit(void *p)
                         if (compute_dirty & 6) scope |= MTLBarrierScopeTextures;
                         if (scope == 0) {
                             st_bc_skip++;
-                        } else if (n_res && !(compute_dirty & 4)) {
+                        } else if (n_res && (!(compute_dirty & 4) || (header & K_BARRIER_TYPED_TEX))) {
                             // Preserve per-resource narrowing even while `typed_read_inval_pending`
                             // is armed; `FLUSH_TYPED_READ_INVAL` still fires before typed readers.
                             rbar_scope = ((scope & MTLBarrierScopeBuffers) ? 1 : 0)
                                 | ((scope & MTLBarrierScopeTextures) ? 2 : 0);
+                            if (header & K_BARRIER_TYPED_TEX) compute_dirty &= ~4;
                         } else {
                             if (scope != (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)) st_bc_narrow++;
                             fn_c_bar(compute, sel_c_bar, scope);
@@ -1216,7 +1228,10 @@ static NTSTATUS submit(void *p)
                                         batch_scope |= nwanted;
                                     }
                                 }
-                                if (!(nh & K_BARRIER_NO_IND)) { ind_c_saw_barrier = 1; ind_cut_barrier = 1; }
+                                if (!(nh & K_BARRIER_NO_IND)) {
+                                    ind_c_saw_barrier = 1;
+                                    if (cb_wrote_buf_since_cut) ind_cut_barrier = 1;
+                                }
                                 if (rfence_armed && !(nh & (K_BARRIER_NO_RENDER | K_BARRIER_RENDER_FRAG_ONLY)))
                                     render_barrier_pending = 1;
                                 len += nl;
@@ -1265,6 +1280,7 @@ static NTSTATUS submit(void *p)
             }
             case K_COPY:
                 if (len != 6) { ok = 0; break; }
+                cb_wrote_buf_since_cut = 1;
                 // Keep up to 1 MiB of 4-byte-aligned non-overlapping buffer copies inside an
                 // active compute encoder to avoid COMPUTE -> BLIT -> COMPUTE fence drains.
                 if (compute && metal_inline_copy_fill_aligned(o[4], o[1] | o[3])
@@ -1314,6 +1330,7 @@ static NTSTATUS submit(void *p)
                 break;
             case K_FILL:
                 if (len != 5) { ok = 0; break; }
+                cb_wrote_buf_since_cut = 1;
                 // Keep up to 1 MiB of 4-byte-aligned buffer fills inside an active compute encoder.
                 if (compute && metal_inline_copy_fill_aligned(o[2], o[1])) {
                     __unsafe_unretained id<MTLComputePipelineState> fp = clear_uav_pipeline(12);
@@ -1879,6 +1896,7 @@ static NTSTATUS submit(void *p)
                 }
                 st_renc++;
                 cb_encoded = 1;
+                cb_wrote_buf_since_cut = 1;
                 RESET_RENDER_CACHE();
                 if (cb_fence_armed) [render waitForFence:fence beforeStages:ALL_RENDER];
                 if (rfence_armed) {
@@ -2131,6 +2149,7 @@ static NTSTATUS submit(void *p)
                 break;
             case K_DOWNLOAD:
                 if (len != 14) { ok = 0; break; }
+                cb_wrote_buf_since_cut = 1;
                 BLIT
                 GPROF_TAG(2);
                 [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[2] sourceLevel:o[1] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
@@ -2397,7 +2416,7 @@ static NTSTATUS submit(void *p)
                     if (chunk_valid == 0) { pos = chunk_end; continue; }
                     int dslot = -1;
                     id<MTLBuffer> dscratch = acquire_detile_pool(
-                        detile_ring_buf, detile_ring_serial, chunk_bytes, 4ull << 20,
+                        detile_ring_buf, detile_ring_serial, detile_ring_used, chunk_bytes, 4ull << 20,
                         MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked,
                         detile_done_serial, last_serial + 1, &dslot);
                     if (!dscratch) { ok = 0; break; }
@@ -2410,7 +2429,7 @@ static NTSTATUS submit(void *p)
                     if (dp_batch) {
                         int jslot = -1;
                         djobs = acquire_detile_pool(
-                            detile_jobs_buf, detile_jobs_serial, chunk_valid * sizeof(struct detile_job), 65536ull,
+                            detile_jobs_buf, detile_jobs_serial, detile_jobs_used, chunk_valid * sizeof(struct detile_job), 65536ull,
                             MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked,
                             detile_done_serial, last_serial + 1, &jslot);
                         if (djobs) {
@@ -3326,6 +3345,7 @@ static NTSTATUS submit(void *p)
                 };
                 if (mode == 0) {
                     if (!ca.w) break;
+                    cb_wrote_buf_since_cut = 1;
                     ERR_AUX_COMPUTE("aux:clear-uav-buf");
                     COMPUTE
                     __unsafe_unretained id<MTLResource> r = OBJ(o[1]);
@@ -3577,6 +3597,7 @@ static NTSTATUS submit(void *p)
                 render_barrier_pending = 0;
                 st_renc++;
                 cb_encoded = 1;
+                cb_wrote_buf_since_cut = 1;
                 if (blit_src) {
                     NSUInteger cw = sw < dw ? sw : dw, ch = sh < dh ? sh : dh;
                     BLIT
@@ -4086,19 +4107,43 @@ static double metal_budget_gb(void)
     return cached;
 }
 
+// What the device allocated for us beyond title memory. currentAllocatedSize
+// counts a buffer wrapping memory without a copy (title memory, physical
+// sections) at its whole length, written or not, and evicting textures
+// cannot lower it: measured against the budget, it would keep the pressure
+// on while the RAM it stands for is mostly never touched.
+static u64 metal_owned_bytes(void)
+{
+    if (!device) return 0;
+    u64 alloc = (u64)device.currentAllocatedSize;
+    u64 wrapped = atomic_load(&res_wrap_bytes) + atomic_load(&res_od_bytes);
+    return alloc > wrapped ? alloc - wrapped : 0;
+}
+
+// The RAM macOS charges the process for: the written pages of title memory
+// and every GPU allocation, which the owned bytes above leave out in part.
+static u64 phys_footprint_bytes(void)
+{
+    task_vm_info_data_t vm;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n) != KERN_SUCCESS) return 0;
+    return (u64)vm.phys_footprint;
+}
+
+// Kept in step with `under_memory_pressure` (`metal/texture.rs`).
 static int metal_over_budget(void)
 {
     if (!device) return 0;
     double b = metal_budget_gb();
     if (b < 0.0) return 0;
-    u64 alloc = (u64)device.currentAllocatedSize;
-    if (b > 0.0) return (double)alloc >= b * 1073741824.0;
+    u64 owned = metal_owned_bytes();
+    if (b > 0.0) return (double)owned >= b * 1073741824.0;
     u64 ws = (u64)device.recommendedMaxWorkingSetSize;
     if (ws == 0) return 0;
     u64 cap = (ws * 7) / 10;
     const u64 max_def = 24ull << 30;
     if (cap > max_def) cap = max_def;
-    return alloc >= cap;
+    return owned >= cap || phys_footprint_bytes() >= ws;
 }
 
 static void prune_empty_tex_heaps(void)
@@ -4335,8 +4380,15 @@ static NTSTATUS make_sampler(void *p)
         d.normalizedCoordinates = a->normalized != 0;
         d.supportArgumentBuffers = YES;
         // Min/max filtering (depth pyramids); macOS 26 and later.
+        // Use objc_msgSend so the bridge still builds against macOS 15 SDKs
+        // where MTLSamplerReductionMode / reductionMode are not declared.
         if (a->reduction) {
-            if (@available(macOS 26.0, *)) d.reductionMode = (MTLSamplerReductionMode)a->reduction;
+            if (@available(macOS 26.0, *)) {
+                SEL sel = @selector(setReductionMode:);
+                if ([d respondsToSelector:sel]) {
+                    ((void (*)(id, SEL, NSUInteger))objc_msgSend)(d, sel, (NSUInteger)a->reduction);
+                }
+            }
         }
         id<MTLSamplerState> s = [device newSamplerStateWithDescriptor:d];
         if (!s) return 0;
@@ -4485,11 +4537,42 @@ static NTSTATUS make_buffer(void *p)
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
         int pooled = 0;
+        int no_resident = (a->flags & 2) != 0;
+        // `flags & 4`: pages on demand. newBufferWithLength takes its whole
+        // length from the machine at once, touched or not; anonymous memory
+        // wrapped without a copy costs only the pages something writes, so
+        // a large XMem physical section the title fills gradually does not
+        // claim all of its RAM up front. Fresh anonymous pages read as zero.
+        if (a->flags & 4) {
+            if ((a->len & 0x3fffull) != 0) return 0;
+            size_t len = (size_t)a->len;
+            void *mem = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (mem == MAP_FAILED) return 0;
+            b = [device newBufferWithBytesNoCopy:mem length:len options:opts
+                                     deallocator:^(void *at, NSUInteger n) { munmap(at, n); }];
+            if (!b) {
+                munmap(mem, len);
+                return 0;
+            }
+            b.label = ON_DEMAND_LABEL;
+            if (!no_resident) {
+                make_resident(b);
+                commit_residency_added_now();
+            }
+            atomic_fetch_add(&res_od_cnt, 1);
+            atomic_fetch_add(&res_od_bytes, (u64)b.allocatedSize);
+            a->handle = hand_out(b);
+            a->gpu = b.gpuAddress;
+            a->cpu = (u64)(uintptr_t)b.contents;
+            a->ok = 1;
+            return 0;
+        }
         // Suballocate 64 KiB-multiple sections up to 32 MiB from shared heaps
         // (64 MiB default, 8 MiB under tight_heaps); verify 16 KiB page
-        // alignment required by mach_vm_remap.
+        // alignment required by mach_vm_remap. Lazy-resident physical chunks
+        // (`flags & 2`) bypass shared heaps so they stay unresident until GPU touch.
         const NSUInteger buf_heap_bytes = tight_heaps() ? BUF_HEAP_BYTES_TIGHT : BUF_HEAP_BYTES_DEFAULT;
-        if (a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
+        if (!no_resident && a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
             if (sa.size > 0 && sa.size <= buf_heap_bytes) {
                 os_unfair_lock_lock(&buf_heap_lock);
@@ -4552,8 +4635,10 @@ static NTSTATUS make_buffer(void *p)
         } else {
             b = [device newBufferWithLength:a->len options:opts];
             if (!b) return 0;
-            make_resident(b);
-            commit_residency_added_now();
+            if (!no_resident) {
+                make_resident(b);
+                commit_residency_added_now();
+            }
             atomic_fetch_add(&res_sbuf_cnt, 1);
             atomic_fetch_add(&res_sbuf_bytes, (u64)b.allocatedSize);
         }
@@ -4779,6 +4864,77 @@ static NTSTATUS rumble_gamepad(void *p)
     return 0;
 }
 
+
+// A pad effect beyond the two motors, for every connected controller that has
+// the part: `target` 0 and 1 are the left and right adaptive trigger of a
+// DualSense, 2 is a controller's light. Positions, strengths, amplitudes and
+// the frequency arrive as GameController takes them, 0 to 1.
+// Trigger kinds: 0 off, 1 feedback (start, strength), 2 weapon (start, end,
+// strength), 3 vibration (start, amplitude, frequency), 4 feedback by position
+// (ten strengths), 5 vibration by position (frequency, ten amplitudes),
+// 6 slope (start, end, start strength, end strength). Light: red, green, blue.
+// Called from the title's own thread, so it takes its controllers from the
+// framework and not from the slots `poll_gamepad` keeps.
+struct gamepad_effect_args { u64 target, kind, native; double v[12]; };
+static NTSTATUS gamepad_effect(void *p)
+{
+    struct gamepad_effect_args *a = p;
+    const u64 target = a->target, kind = a->kind;
+    float v[12];
+    for (int i = 0; i < 12; i++) {
+        const double x = a->v[i];
+        v[i] = x > 0.0 ? (x < 1.0 ? (float)x : 1.0f) : 0.0f;
+    }
+    a->native = 0;
+    if (target > 2) return 0;
+    @autoreleasepool {
+        for (GCController *controller in [GCController controllers]) {
+            if (target == 2) {
+                GCDeviceLight *light = controller.light;
+                if (!light) continue;
+                light.color = [[GCColor alloc] initWithRed:v[0] green:v[1] blue:v[2]];
+                a->native = 1;
+                continue;
+            }
+            GCExtendedGamepad *gp = controller.extendedGamepad;
+            if (![gp isKindOfClass:[GCDualSenseGamepad class]]) continue;
+            GCDualSenseGamepad *pad = (GCDualSenseGamepad *)gp;
+            GCDualSenseAdaptiveTrigger *trigger = target == 0 ? pad.leftTrigger : pad.rightTrigger;
+            if (!trigger) continue;
+            a->native = 1;
+            switch (kind) {
+            case 1:
+                [trigger setModeFeedbackWithStartPosition:v[0] resistiveStrength:v[1]];
+                break;
+            case 2:
+                [trigger setModeWeaponWithStartPosition:v[0] endPosition:v[1] resistiveStrength:v[2]];
+                break;
+            case 3:
+                [trigger setModeVibrationWithStartPosition:v[0] amplitude:v[1] frequency:v[2]];
+                break;
+            case 4: {
+                GCDualSenseAdaptiveTriggerPositionalResistiveStrengths strengths;
+                for (int i = 0; i < GCDualSenseAdaptiveTriggerDiscretePositionCount; i++) strengths.values[i] = v[i];
+                [trigger setModeFeedbackWithResistiveStrengths:strengths];
+                break;
+            }
+            case 5: {
+                GCDualSenseAdaptiveTriggerPositionalAmplitudes amplitudes;
+                for (int i = 0; i < GCDualSenseAdaptiveTriggerDiscretePositionCount; i++) amplitudes.values[i] = v[1 + i];
+                [trigger setModeVibrationWithAmplitudes:amplitudes frequency:v[0]];
+                break;
+            }
+            case 6:
+                [trigger setModeSlopeFeedbackWithStartPosition:v[0] endPosition:v[1] startStrength:v[2] endStrength:v[3]];
+                break;
+            default:
+                [trigger setModeOff];
+                break;
+            }
+        }
+    }
+    return 0;
+}
 
 // Polls native macOS GameController.framework (DualShock 4, DualSense, Xbox)
 // over Bluetooth or USB for slot `a->slot`.
@@ -5828,7 +5984,9 @@ static NTSTATUS watch_op(void *p)
 // 23: CPU memory wiring (mlock/munlock) for deferred CPU-only title commits,
 // preventing macOS VM compression and swap while enforcing a hard wired-RAM
 // headroom cap so the host OS always retains breathing room.
-// op: 0 = lock [va, va + len), 1 = unlock [va, va + len), 2 = query stats.
+// op: 0 = lock [va, va + len), 1 = unlock [va, va + len), 2 = query stats,
+// 3 = the device's allocated size, 4 = the process's physical footprint,
+// 5 = the bytes the memory budget measures (`metal_owned_bytes`) and the footprint.
 struct mlock_op_args { u64 op, va, len, ok, locked_bytes, budget_bytes; };
 
 static u64 mlock_total_wire_cap(void)
@@ -5883,6 +6041,17 @@ static NTSTATUS mlock_op(void *p)
     if (a->op == 3) {
         a->budget_bytes = gpu_wired;
         a->locked_bytes = atomic_load_explicit(&mlock_locked_bytes, memory_order_relaxed);
+        a->ok = 1;
+        return 0;
+    }
+    if (a->op == 4) {
+        a->budget_bytes = phys_footprint_bytes();
+        a->ok = a->budget_bytes != 0;
+        return 0;
+    }
+    if (a->op == 5) {
+        a->budget_bytes = metal_owned_bytes();
+        a->locked_bytes = phys_footprint_bytes();
         a->ok = 1;
         return 0;
     }
@@ -6098,16 +6267,36 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     int revoked = atomic_load_explicit(&gpu_revoked, memory_order_acquire);
     int all_drained = 0;
     if (for_exit && !revoked) {
-        if (event && d0 > 0 && event.signaledValue < d0) [event waitUntilSignaledValue:d0 timeoutMS:250];
-        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) [compute_event waitUntilSignaledValue:c0 timeoutMS:250];
-        if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) [rt_event waitUntilSignaledValue:rt0 timeoutMS:100];
-        if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) [rt_tlas_event waitUntilSignaledValue:rtt0 timeoutMS:100];
+        if (event && d0 > 0 && event.signaledValue < d0) [event waitUntilSignaledValue:d0 timeoutMS:1000];
+        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) [compute_event waitUntilSignaledValue:c0 timeoutMS:1000];
+        if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) [rt_event waitUntilSignaledValue:rt0 timeoutMS:200];
+        if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) [rt_tlas_event waitUntilSignaledValue:rtt0 timeoutMS:200];
+        if (ap_done_ev && ap_done_seq > 0 && ap_done_ev.signaledValue < ap_done_seq) [ap_done_ev waitUntilSignaledValue:ap_done_seq timeoutMS:500];
         all_drained = 1;
         if (event && d0 > 0 && event.signaledValue < d0) all_drained = 0;
         if (compute_event && c0 > 0 && compute_event.signaledValue < c0) all_drained = 0;
         if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) all_drained = 0;
         if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) all_drained = 0;
     }
+
+    // Ensure async present worker is idle before ending residency so it cannot
+    // submit a command buffer referencing unresident allocations during exit.
+    if (for_exit && ap_started && trylock_mutex_ms(&ap_lock, 300)) {
+        u64 ap_deadline = now_ns() + 300000000ull;
+        while (ap_working && now_ns() < ap_deadline) {
+            pthread_mutex_unlock(&ap_lock);
+            usleep(2000);
+            if (!trylock_mutex_ms(&ap_lock, 50)) goto ap_done_wait;
+        }
+        ap_has_job = 0;
+        ap_pending.out_c = nil;
+        ap_pending.cur_c = nil;
+        ap_pending.ov_c = nil;
+        ap_pending.pov_c = nil;
+        ap_pending.pipe = nil;
+        pthread_mutex_unlock(&ap_lock);
+    }
+ap_done_wait:
 
     s0 = last_serial;
     d0 = last_direct_serial;
@@ -6118,7 +6307,11 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     u64 max_c = s0 > c0 ? s0 : c0;
     u64 bumped = 0;
     bumped += (u64)bump_shared_event(event, max_d + 1024);
-    bumped += (u64)order_release(queue_order_seq + 1024);
+    if (!all_drained || revoked) {
+        bumped += (u64)order_release(queue_order_seq + 1024);
+    } else {
+        bumped += (u64)bump_shared_event(queue_order_event, queue_order_seq + 1024);
+    }
     bumped += (u64)bump_shared_event(compute_order_event, compute_order_seq + 1024);
     bumped += (u64)bump_shared_event(compute_event, max_c + 1024);
     bumped += (u64)bump_shared_event(rt_event, rt0 + 1024);
@@ -6132,9 +6325,9 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     }
 
     if (atomic_load_explicit(&residency_ended, memory_order_acquire) == 0) {
-        id<MTLCommandQueue> queues[3] = { queue, compute_queue, rt_queue };
+        id<MTLCommandQueue> queues[4] = { queue, compute_queue, rt_queue, ap_queue };
         id<MTLResidencySet> sets[4] = { residency, residency_wraps, residency_recent, residency_rt };
-        for (int qi = 0; qi < 3; qi++) {
+        for (int qi = 0; qi < 4; qi++) {
             if (!queues[qi]) continue;
             for (int si = 0; si < 4; si++) {
                 if (sets[si]) [queues[qi] removeResidencySet:sets[si]];
@@ -6166,6 +6359,19 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
         }
         os_unfair_lock_unlock(&residency_lock);
     }
+    if (for_exit) {
+        if (trylock_unfair_ms(&tex_heap_lock, 200)) {
+            [tex_heaps removeAllObjects];
+            [tex_heaps_small removeAllObjects];
+            [rt_heaps removeAllObjects];
+            [rt_heaps_small removeAllObjects];
+            os_unfair_lock_unlock(&tex_heap_lock);
+        }
+        if (trylock_unfair_ms(&buf_heap_lock, 200)) {
+            [buf_heaps removeAllObjects];
+            os_unfair_lock_unlock(&buf_heap_lock);
+        }
+    }
 
     static _Atomic int app_nap_ended;
     if (for_exit && app_nap_activity && atomic_exchange(&app_nap_ended, 1) == 0) {
@@ -6193,6 +6399,13 @@ static NTSTATUS shutdown_gpu(void *p)
     @autoreleasepool {
         struct shutdown_args *a = p;
         int for_exit = (!a) || ((a->flags & 1ull) == 0);
+        if (for_exit) {
+            // A pad keeps a trigger effect after the process that set it ends.
+            struct gamepad_effect_args off = {0};
+            gamepad_effect(&off);
+            off.target = 1;
+            gamepad_effect(&off);
+        }
         u64 drained = 0, bumped = 0, res = 0;
         teardown_gpu_state(for_exit ? "process shutdown" : "requested teardown", for_exit, &drained, &bumped, &res);
         if (a) {
@@ -6212,6 +6425,69 @@ static void metal_bridge_destructor(void)
             teardown_gpu_state("library unload", 1, NULL, NULL, NULL);
         }
     }
+}
+
+// Async-signal-safe SIGTERM/SIGINT/SIGHUP GPU teardown: Wine's default signal
+// path terminates without running destructors, which leaves active Metal
+// residency sets and MTLSharedEvent waits wedged in AGXDeviceUserClient (?E).
+// Catching termination signals via a self-pipe lets a normal thread drain
+// in-flight work, bump all shared events, and end residency cleanly before exit.
+static int teardown_sig_pipe[2] = { -1, -1 };
+static _Atomic int teardown_sig_installed;
+
+static void teardown_sig_handler(int sig)
+{
+    unsigned char b = (unsigned char)(sig & 0xff);
+    int fd = teardown_sig_pipe[1];
+    if (fd >= 0) {
+        ssize_t ignored = write(fd, &b, 1);
+        (void)ignored;
+    }
+}
+
+static void *teardown_sig_thread(void *arg)
+{
+    (void)arg;
+    pthread_setname_np("macbox metal sigwait");
+    unsigned char sig = 0;
+    for (;;) {
+        ssize_t n = read(teardown_sig_pipe[0], &sig, 1);
+        if (n == 1) break;
+        if (n < 0 && errno == EINTR) continue;
+        return NULL;
+    }
+    @autoreleasepool {
+        teardown_gpu_state("signal", 1, NULL, NULL, NULL);
+    }
+    _exit(128 + (int)sig);
+}
+
+static void install_signal_teardown_once(void)
+{
+    if (atomic_exchange(&teardown_sig_installed, 1) != 0) return;
+    if (pipe(teardown_sig_pipe) != 0) {
+        teardown_sig_pipe[0] = teardown_sig_pipe[1] = -1;
+        return;
+    }
+    fcntl(teardown_sig_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(teardown_sig_pipe[1], F_SETFD, FD_CLOEXEC);
+    int fl = fcntl(teardown_sig_pipe[1], F_GETFL, 0);
+    if (fl >= 0) fcntl(teardown_sig_pipe[1], F_SETFL, fl | O_NONBLOCK);
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &attr, teardown_sig_thread, NULL) == 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = teardown_sig_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESTART;
+        sigaction(SIGTERM, &sa, NULL);
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGHUP, &sa, NULL);
+    }
+    pthread_attr_destroy(&attr);
 }
 
 // 27: alias `[src, src + size)` onto `[target, target + size)` in this task via mach_vm_remap.
@@ -6314,5 +6590,6 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     vm_detach,
     host_memory,
     rumble_gamepad,
+    gamepad_effect,
 };
 OBJC

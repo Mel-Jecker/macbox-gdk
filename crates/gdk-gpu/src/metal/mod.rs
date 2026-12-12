@@ -434,6 +434,34 @@ impl Metal {
         self.new_buffer_with_flags(len, 1)
     }
 
+    /// Allocates a shared, untracked Metal buffer of `len` zeroed bytes
+    /// (a multiple of 16 KiB) whose pages take RAM only once written;
+    /// resident until released, or with `lazy` left out of Metal's residency
+    /// set until first GPU translation.
+    pub(crate) fn new_buffer_on_demand(&self, len: usize, lazy: bool) -> Option<SharedBuffer> {
+        self.new_buffer_with_flags(len, 4 | if lazy { 2 } else { 0 })
+    }
+
+    /// The process's physical footprint in bytes (`phys_footprint`, what
+    /// macOS charges the process for, GPU allocations included).
+    #[cfg(test)]
+    pub(crate) fn footprint_bytes(&self) -> Option<u64> {
+        let mut a = MlockOpArgs { op: 4, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::MlockOp, &mut a) };
+        (a.ok != 0).then_some(a.budget_bytes)
+    }
+
+    /// What the memory budget measures: the device's allocations beyond
+    /// buffers wrapping memory without a copy, and the process's physical
+    /// footprint. `None` from a bridge without them.
+    pub(crate) fn pressure_bytes(&self) -> Option<(u64, u64)> {
+        let mut a = MlockOpArgs { op: 5, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::MlockOp, &mut a) };
+        (a.ok != 0).then_some((a.budget_bytes, a.locked_bytes))
+    }
+
     fn new_buffer_with_flags(&self, len: usize, flags: u64) -> Option<SharedBuffer> {
         let mut a = NewBufferArgs { len: len as u64, flags, ..Default::default() };
         // SAFETY: the entry's struct.
@@ -517,6 +545,21 @@ impl Metal {
         };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::RumbleGamepad, &mut a) };
+        a.native != 0
+    }
+
+    /// Sets an adaptive trigger (`target` 0 left, 1 right) or the light
+    /// (`target` 2) of every native controller that has it; the kinds and
+    /// values are the bridge's (`gamepad_effect`). Whether any had it.
+    pub(crate) fn gamepad_effect(&self, target: u32, kind: u32, values: [f64; 12]) -> bool {
+        let mut a = bridge::GamepadEffectArgs {
+            target: u64::from(target),
+            kind: u64::from(kind),
+            native: 0,
+            v: values,
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::GamepadEffect, &mut a) };
         a.native != 0
     }
 

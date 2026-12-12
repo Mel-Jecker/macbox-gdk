@@ -64,7 +64,9 @@ cat <<'OBJC'
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdlib.h>
@@ -87,7 +89,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 39
+#define ABI 40
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -201,6 +203,7 @@ static int order_release(u64 seq)
     return bumped;
 }
 static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, u64 *out_bumped, u64 *out_res);
+static void install_signal_teardown_once(void);
 static void gpu_error(NSError *e)
 {
     if (e && [e.domain isEqualToString:MTLCommandBufferErrorDomain]
@@ -218,12 +221,15 @@ static void gpu_error(NSError *e)
     }
 }
 static NSString *const WRAP_LABEL = @"wrap";
+static NSString *const ON_DEMAND_LABEL = @"on demand";
 static _Atomic u64 res_wrap_cnt, res_wrap_bytes;
 static _Atomic u64 res_th_cnt, res_th_bytes;
 static _Atomic u64 res_rh_cnt, res_rh_bytes;
 static _Atomic u64 res_bh_cnt, res_bh_bytes;
 static _Atomic u64 res_stex_cnt, res_stex_bytes;
 static _Atomic u64 res_sbuf_cnt, res_sbuf_bytes;
+// Buffers whose pages take RAM only once written (`make_buffer` flag 2).
+static _Atomic u64 res_od_cnt, res_od_bytes;
 // Metal IR (converted MTLLibrary + reflection) and sharded MTLBinaryArchive cache.
 // `read_archives_by_kind` is loaded once at init and never mutated, so all pipeline
 // worker threads look up cached binaries lock-free in parallel (only searching shards
@@ -1457,7 +1463,7 @@ static void unmake_resident(id<MTLAllocation> allocation)
     } else if (residency_wraps && [residency_wraps containsAllocation:allocation]) {
         [residency_wraps removeAllocation:allocation];
         residency_wraps_removed++;
-    } else if (residency) {
+    } else if (residency && [residency containsAllocation:allocation]) {
         [residency removeAllocation:allocation];
         residency_removed++;
     }
@@ -1482,7 +1488,7 @@ static void unmake_resident_wrap(id<MTLAllocation> allocation)
     if (residency_recent && [residency_recent containsAllocation:allocation]) {
         [residency_recent removeAllocation:allocation];
         residency_recent_removed++;
-    } else if (residency_wraps) {
+    } else if (residency_wraps && [residency_wraps containsAllocation:allocation]) {
         [residency_wraps removeAllocation:allocation];
         residency_wraps_removed++;
     }
@@ -1606,13 +1612,18 @@ static void commit_residency_added_now(void)
 }
 
 static void prune_empty_tex_heaps(void);
+static int metal_over_budget(void);
+
 static void maintain_residency_on_present(u64 frame)
 {
     if (gpu_dead()) return;
+    // Over the budget, removals are committed every frame: a residency set
+    // keeps what it lost allocated until it commits.
+    int pressed = metal_over_budget();
     os_unfair_lock_lock(&residency_lock);
     u64 r0 = stats_enabled() ? now_ns() : 0;
     u64 n = 0;
-    if (residency_removed >= 32 || (residency_removed > 0 && (frame & 255) == 0)) {
+    if (residency_removed >= 32 || (residency_removed > 0 && ((frame & 255) == 0 || pressed))) {
         [residency commit];
         if (residency_detach) [residency requestResidency];
         residency_added = 0;
@@ -1634,14 +1645,14 @@ static void maintain_residency_on_present(u64 frame)
             residency_recent_removed = 0;
             n += 2;
         }
-    } else if (residency_recent_removed >= 64 || (residency_recent_removed > 0 && ((frame & 63) == 0 || residency_flush_removals))) {
+    } else if (residency_recent_removed >= 64 || (residency_recent_removed > 0 && ((frame & 63) == 0 || residency_flush_removals || pressed))) {
         [residency_recent commit];
         if (residency_detach) [residency_recent requestResidency];
         residency_recent_added = 0;
         residency_recent_removed = 0;
         n++;
     }
-    if (residency_wraps_removed >= 128 || (residency_wraps_removed > 0 && ((frame & 255) == 0 || residency_flush_removals))) {
+    if (residency_wraps_removed >= 128 || (residency_wraps_removed > 0 && ((frame & 255) == 0 || residency_flush_removals || pressed))) {
         [residency_wraps commit];
         if (residency_detach) [residency_wraps requestResidency];
         residency_wraps_added = 0;
@@ -1650,7 +1661,7 @@ static void maintain_residency_on_present(u64 frame)
     }
     // Released BLAS/TLAS: the queues hold `residency_rt`, so commit removals
     // here too rather than only at the next fresh TLAS build.
-    if (residency_rt && (residency_rt_removed >= 16 || (residency_rt_removed > 0 && ((frame & 63) == 0 || residency_flush_removals)))) {
+    if (residency_rt && (residency_rt_removed >= 16 || (residency_rt_removed > 0 && ((frame & 63) == 0 || residency_flush_removals || pressed)))) {
         [residency_rt commit];
         if (residency_detach) [residency_rt requestResidency];
         residency_rt_added = 0;
@@ -1712,6 +1723,7 @@ static NTSTATUS init(void *p)
             if (error_info_level() >= 2)
                 fprintf(stderr, "macbox_metal: warning: MACBOX_METAL_ERROR_INFO >= 2 splits compute encoders and can significantly reduce performance; disable it for benchmarks\n");
             device = MTLCreateSystemDefaultDevice();
+            install_signal_teardown_once();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
             queue_order_event = [device newSharedEvent];
@@ -2442,7 +2454,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint sys_start, pad0, pad1, pad2;\n"
     "    uchar chars[144];\n"
     "};\n"
-    "constant uchar kHudGlyphs[42][7] = {\n"
+    "constant uchar kHudGlyphs[44][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -2485,6 +2497,8 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x02,0x04,0x08,0x08,0x08,0x04,0x02},\n" // 39: (
     "    {0x08,0x04,0x02,0x02,0x02,0x04,0x08},\n" // 40: )
     "    {0x11,0x11,0x0A,0x04,0x04,0x04,0x04},\n" // 41: Y
+    "    {0x11,0x11,0x11,0x1F,0x11,0x11,0x11},\n" // 42: H
+    "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F},\n" // 43: E
     "};\n"
     "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out) {\n"
     "    if (gp.x < 0 || gp.y < 0) return false;\n"
@@ -2502,7 +2516,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint gx = uint(gp.x) % 6u;\n"
     "    if (ci >= cnt || gx >= 5u) return false;\n"
     "    uchar g = h.chars[row * 48u + ci];\n"
-    "    if (g >= 42u) return false;\n"
+    "    if (g >= 44u) return false;\n"
     "    row_out = row;\n"
     "    ci_out = ci;\n"
     "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
@@ -2764,6 +2778,8 @@ static uint8_t hud_char_code(char ch)
     case '(': return 39;
     case ')': return 40;
     case 'Y': return 41;
+    case 'H': return 42;
+    case 'E': return 43;
     default:  return 11;
     }
 }
@@ -2775,6 +2791,10 @@ static _Atomic int hud_cpu_pct = -1;
 static _Atomic int hud_gpu_pct = -1;
 static _Atomic int hud_ram_mb = -1;
 static _Atomic int hud_sys_pct = -1;
+// The system's thermal pressure level, as `powermetrics` shows it: 0 nominal,
+// 1 moderate, 2 heavy, 3 trapping, 4 sleeping. From heavy on macOS lowers the
+// GPU clock. NSProcessInfo.thermalState is coarser: it stays "fair" at heavy.
+static _Atomic int hud_thermal = -1;
 static _Atomic int hud_sys_inflight;
 static _Atomic u64 hud_sys_last_ns;
 
@@ -2793,6 +2813,14 @@ static void hud_maybe_refresh_sys_metrics(u64 now)
         sys_q = dispatch_queue_create("macbox.hud.sys", attr);
     });
     dispatch_async(sys_q, ^{
+        static int thermal_token = -1;
+        if (thermal_token < 0 && notify_register_check("com.apple.system.thermalpressurelevel", &thermal_token) != NOTIFY_STATUS_OK)
+            thermal_token = -2;
+        uint64_t level = 0;
+        if (thermal_token >= 0 && notify_get_state(thermal_token, &level) == NOTIFY_STATUS_OK)
+            atomic_store_explicit(&hud_thermal, (int)level, memory_order_relaxed);
+        else
+            atomic_store_explicit(&hud_thermal, (int)[NSProcessInfo processInfo].thermalState, memory_order_relaxed);
         static mach_port_t host_port = MACH_PORT_NULL;
         static int have_cpu = 0;
         static u64 prev_active = 0, prev_total = 0;
@@ -2976,6 +3004,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     int gpu = atomic_load_explicit(&hud_gpu_pct, memory_order_relaxed);
     int ram_mb = atomic_load_explicit(&hud_ram_mb, memory_order_relaxed);
     int sys_pct = atomic_load_explicit(&hud_sys_pct, memory_order_relaxed);
+    int thermal = atomic_load_explicit(&hud_thermal, memory_order_relaxed);
 
     char row0[52], row1[64];
     const int hud_mode = atomic_load_explicit(&fps_hud_mode, memory_order_relaxed);
@@ -3008,6 +3037,10 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         } else {
             snprintf(row0, sizeof(row0), "-- FPS | --.- ms");
         }
+    }
+    if (!mini && thermal >= 0) {
+        size_t l0 = strlen(row0);
+        snprintf(row0 + l0, sizeof(row0) - l0, " | HEAT %d", thermal > 9 ? 9 : thermal);
     }
 
     if (gpu >= 0 && ram_mb >= 0) {
@@ -4780,7 +4813,7 @@ static NTSTATUS present(void *p)
                        && !atomic_load_explicit(&fg_snap_cal, memory_order_relaxed)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
                        && (inflight <= 1 || (inflight == 2 && ema_us < 115000)));
-        id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
+        id<CAMetalDrawable> __attribute__((unused)) drawable_interp = want_fg ? [layer nextDrawable] : nil;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
         if (!drawable) {
@@ -5349,6 +5382,9 @@ static NTSTATUS release_handle(void *p)
                     is_wrap = 1;
                     atomic_fetch_sub(&res_wrap_cnt, 1);
                     atomic_fetch_sub(&res_wrap_bytes, sz);
+                } else if ([(id<MTLBuffer>)object label] == ON_DEMAND_LABEL) {
+                    atomic_fetch_sub(&res_od_cnt, 1);
+                    atomic_fetch_sub(&res_od_bytes, sz);
                 } else {
                     atomic_fetch_sub(&res_sbuf_cnt, 1);
                     atomic_fetch_sub(&res_sbuf_bytes, sz);
@@ -7082,14 +7118,47 @@ static struct detile_batch_meta detile_grid(uint32_t jobs, uint32_t tiles, uint3
 
 static u64 detile_ring_serial[16];
 static __strong id<MTLBuffer> detile_ring_buf[16];
+static u64 detile_ring_used[16];
 static u64 detile_jobs_serial[16];
 static __strong id<MTLBuffer> detile_jobs_buf[16];
+static u64 detile_jobs_used[16];
 
-static id<MTLBuffer> acquire_detile_pool(id<MTLBuffer> __strong *ring, u64 *ser, u64 bytes, u64 min_bytes, MTLResourceOptions opts, u64 done_serial, u64 reserve_serial, int *out_slot)
+// A pooled detile buffer the GPU is done with and no upload took for this
+// long goes: a slot grows to the largest upload it served (a whole mip of
+// a large texture) and would otherwise hold that until the process ends.
+#define DETILE_POOL_IDLE_NS (2000ull * 1000 * 1000)
+
+static void trim_detile_pool(id<MTLBuffer> __strong *ring, u64 *ser, u64 *used, u64 done_serial, int keep, u64 now)
 {
+    int trimmed = 0;
+    for (int i = 0; i < 16; i++) {
+        if (i == keep || !ring[i] || ser[i] > done_serial || now - used[i] < DETILE_POOL_IDLE_NS) continue;
+        unmake_resident(ring[i]);
+        ring[i] = nil;
+        ser[i] = 0;
+        trimmed = 1;
+    }
+    // The residency set holds what it lost until it commits, which removals
+    // alone wait hundreds of frames for. Trims are seconds apart at most.
+    if (!trimmed || gpu_dead()) return;
+    os_unfair_lock_lock(&residency_lock);
+    if (residency) {
+        [residency commit];
+        if (residency_detach) [residency requestResidency];
+        residency_added = 0;
+        residency_removed = 0;
+    }
+    os_unfair_lock_unlock(&residency_lock);
+}
+
+static id<MTLBuffer> acquire_detile_pool(id<MTLBuffer> __strong *ring, u64 *ser, u64 *used, u64 bytes, u64 min_bytes, MTLResourceOptions opts, u64 done_serial, u64 reserve_serial, int *out_slot)
+{
+    u64 now = now_ns();
     *out_slot = scratch_best_fit(ring, ser, 16, bytes, done_serial);
     if (*out_slot >= 0) {
         ser[*out_slot] = reserve_serial;
+        used[*out_slot] = now;
+        trim_detile_pool(ring, ser, used, done_serial, *out_slot, now);
         return ring[*out_slot];
     }
     u64 want = (bytes + 65535ull) & ~65535ull;
@@ -7102,10 +7171,12 @@ static id<MTLBuffer> acquire_detile_pool(id<MTLBuffer> __strong *ring, u64 *ser,
             make_resident(next);
             ring[i] = next;
             ser[i] = reserve_serial;
+            used[i] = now;
             *out_slot = i;
             break;
         }
     }
+    trim_detile_pool(ring, ser, used, done_serial, *out_slot, now);
     return next;
 }
 

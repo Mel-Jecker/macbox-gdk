@@ -258,6 +258,22 @@ fn compute_budget_override() -> Option<u64> {
     })
 }
 
+/// Longest wait for one pipeline when uses are not skipped: past it, the
+/// use is skipped after all, so a worker that never finishes cannot hang
+/// the title.
+const NO_SKIP_CAP: Duration = Duration::from_secs(120);
+
+/// Whether a use may be skipped when its pipeline is not made within the
+/// frame's budget (`MACBOX_PIPELINE_SKIP=1`, or a budget set with
+/// `MACBOX_GRAPHICS_BUDGET_MS` / `MACBOX_COMPUTE_BUDGET_MS`). By default a
+/// use waits until its pipeline is made: a title draws some passes only
+/// once (tables at load), and a skipped one stays missing for the session.
+fn skips_allowed(override_ms: Option<u64>) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    override_ms.is_some()
+        || *ON.get_or_init(|| std::env::var("MACBOX_PIPELINE_SKIP").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Per-frame wait budget for a non-screen pipeline.
 fn live_budget(
     graphics: bool,
@@ -314,6 +330,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         wait(p, crate::frame::current());
         if p.made.get().is_none() {
             PENDING_SKIPS.fetch_add(1, Ordering::Relaxed);
+            if !skips_allowed(None) {
+                tracing::warn!(key = %p.key, "pipeline not made within the wait limit: its use is skipped");
+            }
         }
     }
     p.made.get()?.as_ref()
@@ -414,7 +433,11 @@ fn wait(p: &Pending, frame: u64) {
     };
     let graphics = p.graphics.is_some();
     let override_ms = if graphics { graphics_budget_override() } else { compute_budget_override() };
-    let budget = live_budget(graphics, frame, first_frame, WAITING.load(Ordering::Relaxed), override_ms);
+    let budget = if skips_allowed(override_ms) {
+        live_budget(graphics, frame, first_frame, WAITING.load(Ordering::Relaxed), override_ms)
+    } else {
+        NO_SKIP_CAP
+    };
     let left = budget.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     if left.is_zero() {
         return;

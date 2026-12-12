@@ -1064,13 +1064,6 @@ impl<'a> Lower<'a> {
             });
             let has_cache_inv =
                 insts().any(|i| matches!(i.name(), "buffer_gl0_inv" | "buffer_gl1_inv"));
-            let has_vscnt = insts().any(|i| i.name() == "s_waitcnt_vscnt");
-            let has_mem_atomic = insts().any(|i| {
-                let n = i.name();
-                n.starts_with("buffer_atomic_")
-                    || n.starts_with("global_atomic_")
-                    || n.starts_with("image_atomic_")
-            });
             let has_returning_atomic = insts().any(|i| {
                 let n = i.name();
                 (n.starts_with("buffer_atomic_")
@@ -1086,7 +1079,6 @@ impl<'a> Lower<'a> {
             let has_barrier = insts().any(|i| i.name() == "s_barrier");
             has_glc_mem
                 || has_cache_inv
-                || (has_vscnt && has_mem_atomic)
                 || (has_returning_atomic && writes_uavs && has_barrier)
         };
         let root_memory = x.res.scalar.iter().any(|s| matches!(s.1.param, MEMORY | USER_DATA))

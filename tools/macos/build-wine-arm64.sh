@@ -58,10 +58,18 @@ for p in $PATCHES; do
     patch -d "$SRC" -p1 -f -s < "$p"
 done
 
-# Match wine.app's CFBundleIdentifier to the provisioning profile's App ID.
+# Match wine.app's CFBundleIdentifier to the provisioning profile's App ID
+# and declare the Games category so macOS Game Mode activates automatically.
 PLIST="$SRC/loader/wine_info.plist.in"
 if grep -q '<string>org\.winehq\.wine</string>' "$PLIST"; then
     sed -i '' "s|<string>org\.winehq\.wine</string>|<string>${WINE_BUNDLE_ID}</string>|" "$PLIST"
+fi
+if ! grep -q 'LSApplicationCategoryType' "$PLIST"; then
+    sed -i '' 's|</dict>|    <key>LSApplicationCategoryType</key>\
+    <string>public.app-category.games</string>\
+    <key>LSSupportsGameMode</key>\
+    <true/>\
+</dict>|' "$PLIST"
 fi
 
 export PATH="$BREW/opt/bison/bin:$BREW/opt/flex/bin:$BREW/bin:/usr/bin:/bin:/usr/sbin:/sbin:$LLVM_MINGW/bin"

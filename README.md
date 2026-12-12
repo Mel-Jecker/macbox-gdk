@@ -268,7 +268,8 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_CACHE_DIR` | path | `~/Library/Caches/macbox-gdk/cache` | Translated shader cache root (stale hash folders auto-pruned on startup). |
 | `MACBOX_METAL_CACHE` | path | `~/Library/Caches/macbox-gdk/metal-cache` | Sharded `MTLBinaryArchive` pipeline cache directory. |
 | `MACBOX_DATA_DIR` / `MACBOX_GAME_DIR` / `MACBOX_CONFIG` | path | external | Override runtime save/data dir, game root, or config file (must be outside repo). |
-| `MACBOX_TITLE_HOOKS` | path or `0` | unset | External TOML runtime detour profile (verified by image BLAKE3 and entry prologues; supports `upscaler_pick_mode`, `upscaler_render_size`, `legacy_ui_offsets`, `ui_pool_series_s/x`, and per-field graphics presets). |
+| `MACBOX_TITLE_HOOKS` | path or `0` | unset | External TOML runtime detour profile (verified by image BLAKE3 and entry prologues; supports `upscaler_pick_mode`, `upscaler_render_size`, `legacy_ui_offsets`, `ui_pool_series_s/x`, `pad_effects`, and per-field graphics presets). |
+| `MACBOX_PAD_EFFECTS` | `0`, `1` | `1` | Pass a title's adaptive trigger and light bar effects on to a native DualSense (needs `[pad_effects]` in the `MACBOX_TITLE_HOOKS` profile). |
 | `MACBOX_TITLE_PRESET` | preset name | profile default | Select active preset from `MACBOX_TITLE_HOOKS` (`off` disables all hooks). |
 | `MACBOX_OUTPUT_RES` / `MACBOX_UPSCALER_SCALE` / `MACBOX_FRAME_RATE` / `MACBOX_TEXTURE_DROP` / `MACBOX_LOD_SCALE` | override values | profile preset | Per-field overrides on top of the selected `MACBOX_TITLE_HOOKS` preset. |
 

@@ -33,6 +33,15 @@ pub struct FieldPatch {
     pub f32_val: Option<f32>,
 }
 
+/// Where a title hands over the pad effects it builds (adaptive triggers,
+/// the light): the slot that holds the pointer to its per-platform apply
+/// function, and the function the slot points at in this build.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct PadEffects {
+    pub slot_rva: usize,
+    pub apply_rva: usize,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PresetConfig {
     #[serde(default)]
@@ -64,6 +73,8 @@ pub struct TitleHooksFile {
     pub ui_pool_series_s: Option<UiPoolPatch>,
     #[serde(default)]
     pub ui_pool_series_x: Option<UiPoolPatch>,
+    #[serde(default)]
+    pub pad_effects: Option<PadEffects>,
     #[serde(default)]
     pub lod_scale_rva: Option<usize>,
     #[serde(default)]

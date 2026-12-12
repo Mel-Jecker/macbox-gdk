@@ -5,6 +5,7 @@
 
 mod census;
 mod inspect;
+mod pad_effects;
 mod plugins;
 mod replay;
 mod run;

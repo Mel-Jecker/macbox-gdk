@@ -646,6 +646,11 @@ pub fn install(
         }
     }
 
+    if let Some(effects) = cfg.pad_effects
+        && crate::pad_effects::install(image_base, image_size, effects)
+    {
+        installed.push(format!("pad_effects@{:#x}", effects.slot_rva));
+    }
     println!(
         "title-hooks    preset={preset_name}, output={:?}, scale={:?}, fps={:?}, tex_drop={tex_drop}, lod={:?}, hooks=[{}]",
         output_res,

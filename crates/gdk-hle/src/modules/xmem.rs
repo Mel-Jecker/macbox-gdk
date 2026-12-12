@@ -924,11 +924,30 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     1
 }
 
+/// Maximum pages per `MetalPhysicalHeap` chunk (`MACBOX_METAL_PHYS_CHUNK_MB`,
+/// default 32 MiB = 512 × 64 KiB pages; `0` disables chunking). Chunking lets
+/// lazy-resident physical heaps keep untouched pool pages and non-GPU slices
+/// out of Metal's wired residency set.
+fn phys_chunk_pages() -> usize {
+    static PAGES: OnceLock<usize> = OnceLock::new();
+    *PAGES.get_or_init(|| {
+        let mb = std::env::var("MACBOX_METAL_PHYS_CHUNK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(32);
+        if mb == 0 {
+            usize::MAX
+        } else {
+            (mb << 20) / PAGE
+        }
+    })
+}
+
 /// Splits a physical-page allocation across multiple Metal heaps if a single
-/// allocation exceeds Metal's maximum buffer length.
+/// allocation exceeds `phys_chunk_pages()` or Metal's maximum buffer length.
 fn allocate_sections<T>(n: usize, mut make: impl FnMut(usize) -> Option<T>) -> Option<Vec<(usize, T)>> {
     let mut left = n;
-    let mut limit = n;
+    let mut limit = n.min(phys_chunk_pages().max(1));
     let mut sections = Vec::new();
     while left != 0 {
         let size = left.min(limit);
