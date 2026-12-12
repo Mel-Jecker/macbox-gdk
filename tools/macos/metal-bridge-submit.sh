@@ -233,12 +233,12 @@ static NTSTATUS submit(void *p)
         int has_cur_pass = 0, skip_next_pass = 0;
         // Direct dispatch for uncounted single-record indirect compute (`o[5] == 0 && records == 1`):
         // avoids GPU clamp_batch overhead while synchronizing indirect argument buffers across
-        // compute writes on Apple Silicon (`=3` default: fence split on dirty+barrier only,
-        // `=2` fence split on dirty+barrier/pipe-switch, `=1` no fence split, `=0` off).
+        // compute writes on Apple Silicon (`=3`: fence split on dirty+barrier only,
+        // `=2` fence split on dirty+barrier/pipe-switch, `=1` no fence split, `=0` default: enforce the GPU work budget).
         static int direct_ind_c = -1;
         if (direct_ind_c < 0) {
             const char *v = getenv("MACBOX_METAL_DIRECT_INDIRECT_COMPUTE");
-            direct_ind_c = (v && v[0]) ? atoi(v) : 3;
+            direct_ind_c = (v && v[0]) ? atoi(v) : 0;
         }
         // MACBOX_METAL_INDIRECT_COMPUTE_CUT=1: commit earlier GPU work before an
         // indirect compute dispatch fetches its arguments (default 0: keep it in
@@ -459,12 +459,12 @@ static NTSTATUS submit(void *p)
                 double _pre_at = CACurrentMediaTime(), _pre_prev = last_commit_at; \
                 last_commit_at = _pre_at; \
                 [_pre_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
-                    if (_detile_overflow) [_detile_overflow endResidency]; \
                     if (done.status == MTLCommandBufferStatusError) { \
                         if (error_word) atomic_fetch_add(error_word, 1); \
-                        report_error(done, _pre_ser); \
                         if (_pre_qseq > 0) { if (_pre_ev == queue_order_event) order_release(_pre_qseq); else bump_shared_event(_pre_ev, _pre_qseq); } \
+                        report_error(done, _pre_ser); \
                     } \
+                    if (_detile_overflow) [_detile_overflow endResidency]; \
                     if (gpu_word && done.status == MTLCommandBufferStatusCompleted \
                         && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) { \
                         u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9); \
@@ -712,15 +712,10 @@ static NTSTATUS submit(void *p)
                     if (indirect_compute_cut && ind_cut_barrier && cb_wrote_buf_since_cut && cb_encoded && o[1]) {
                         ind_cut_barrier = 0;
                         FLUSH_PRE_MFX();
-                        // No event waits here (unlike after MetalFX): those drain the GPU on
-                        // every such dispatch. This queue runs its command buffers in order,
-                        // and the fences the committed encoders updated still order the
-                        // next encoder's work after theirs.
-                        commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:indirect", (unsigned long long)(last_serial + 1)] : nil);
-                        cb_encoded = 0;
-                        cb_wrote_buf_since_cut = 0;
-                        cb_fence_armed = 1;
-                        rfence_armed = 1;
+                        // Wait on the event the producer just encoded. Reusing both
+                        // encoder fences here can wait on an unrelated render pass
+                        // or a failed producer whose fence can never be updated.
+                        START_POST_MFX_CB();
                     }
                     COMPUTE
                     if (direct_dispatch(o, direct_ind_c)) {
@@ -3794,15 +3789,17 @@ static NTSTATUS submit(void *p)
             (void)rect_scratch;
             (void)depth_scratch;
             (void)detile_keep;
+            // Free dependent work before diagnostics or cleanup can block on
+            // the residency lock held by a submitting thread.
+            if (done.status == MTLCommandBufferStatusError) {
+                if (error_word) atomic_fetch_add(error_word, 1);
+                bump_shared_event(use_compute ? compute_event : event, serial);
+                if (qseq > 0) order_release(qseq);
+                report_error(done, serial);
+            }
             if (detile_overflow) [detile_overflow endResidency];
             (void)cb_retain;
             for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
-            if (done.status == MTLCommandBufferStatusError) {
-                if (error_word) atomic_fetch_add(error_word, 1);
-                report_error(done, serial);
-                bump_shared_event(use_compute ? compute_event : event, serial);
-                if (qseq > 0) order_release(qseq);
-            }
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                 && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
                 u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);

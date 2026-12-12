@@ -195,19 +195,26 @@ static int order_release(u64 seq)
     int bumped = bump_shared_event(queue_order_event, seq);
     if (!queue_order_fast) return bumped;
     atomic_store_explicit(&order_fault_seen, 1, memory_order_release);
-    u64 top = queue_order_seq > seq ? queue_order_seq : seq;
+    // Only replace the failed signal. Later buffers may still be writing
+    // resources used by their own successors. Teardown passes its own high value.
     id<MTLCommandBuffer> r = [order_recovery_queue commandBuffer];
     if (!r) return bumped;
-    [r encodeSignalEvent:queue_order_fast value:top];
+    [r encodeSignalEvent:queue_order_fast value:seq];
     [r commit];
     return bumped;
 }
 static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, u64 *out_bumped, u64 *out_res);
 static void install_signal_teardown_once(void);
+static _Atomic int mfx_fg_enabled;
 static void gpu_error(NSError *e)
 {
-    if (e && [e.domain isEqualToString:MTLCommandBufferErrorDomain]
-        && e.code == MTLCommandBufferErrorAccessRevoked
+    if (!e || ![e.domain isEqualToString:MTLCommandBufferErrorDomain]) return;
+    // An aborted frame may never supply valid history. Keep presenting real
+    // frames and avoid queuing more interpolation work behind a timeout.
+    if (e.code == MTLCommandBufferErrorTimeout && atomic_exchange(&mfx_fg_enabled, 0)) {
+        fprintf(stderr, "macbox_metal: GPU timeout, disabling frame generation for this run\n");
+    }
+    if (e.code == MTLCommandBufferErrorAccessRevoked
         && atomic_exchange(&gpu_revoked, 1) == 0) {
         atomic_store_explicit(&gpu_stopping, 1, memory_order_seq_cst);
         fprintf(stderr, "macbox_metal: macOS revoked this process's GPU access after repeated GPU errors; "
@@ -1870,7 +1877,6 @@ struct macdrv_functions {
 static struct macdrv_functions *macdrv;
 static CAMetalLayer *layer;
 static void *metal_view;
-static int mfx_fg_enabled;
 
 // The backing scale of the screen the layer's window is on (2 on Retina
 // displays). winemac leaves the Metal layer at its default scale of 1, so on
@@ -4199,7 +4205,6 @@ struct ap_job {
     id<MTLRenderPipelineState> pipe;
     u64 ready_val;
     u64 done_val;
-    u64 wait_val;
     double pace_dt;
 };
 
@@ -4215,10 +4220,15 @@ static int ap_started;
 static int ap_has_job;
 static int ap_working;
 static struct ap_job ap_pending;
-// The largest `done_val` of a job the worker has taken. A taken job always
-// signals its `done_val` (or the nop path does), so every wait up to this
-// value is satisfied without depending on later work. Under `ap_lock`.
-static u64 ap_taken_done;
+
+// Never put a wait for a drawable on the rendering queue. If the display
+// worker still owns a slot after 16 ms, fall back to a real frame.
+// A zero budget is a poll when switching back to synchronous presentation.
+static int ap_reusable(u64 value, NSUInteger budget_ms)
+{
+    if (!value || ap_done_ev.signaledValue >= value) return 1;
+    return budget_ms && [ap_done_ev waitUntilSignaledValue:value timeoutMS:budget_ms];
+}
 
 // Promote hot render/present/submission threads to QOS_CLASS_USER_INTERACTIVE
 // once per thread so macOS schedules them on Performance cores instead of
@@ -4243,6 +4253,20 @@ static void pcore_promote_thread_once(void)
     }
 }
 
+// Both drawables and the no-drawable path can time out. Only the last
+// command buffer for the job may release its textures on failure.
+static void ap_track(id<MTLCommandBuffer> cb, u64 done_val)
+{
+    if (done_val) [cb encodeSignalEvent:ap_done_ev value:done_val];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status == MTLCommandBufferStatusError) {
+            if (done_val) bump_shared_event(ap_done_ev, done_val);
+            if (error_word) atomic_fetch_add(error_word, 1);
+            gpu_error(done.error);
+        }
+    }];
+}
+
 static void *ap_worker_main(void *unused)
 {
     (void)unused;
@@ -4259,7 +4283,6 @@ static void *ap_worker_main(void *unused)
         ap_pending.pov_c = nil;
         ap_pending.pipe = nil;
         ap_has_job = 0;
-        if (job.done_val > ap_taken_done) ap_taken_done = job.done_val;
         ap_working = 1;
         pthread_cond_broadcast(&ap_cv);
         pthread_mutex_unlock(&ap_lock);
@@ -4337,6 +4360,7 @@ static void *ap_worker_main(void *unused)
                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                 }
                 [ienc endEncoding];
+                ap_track(cb1, 0);
                 track_drawable_gpu(cb1);
                 fgp_watch(d_interp, 1, 0.0);
                 [cb1 presentDrawable:d_interp];
@@ -4398,13 +4422,7 @@ static void *ap_worker_main(void *unused)
                         [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                     }
                     [renc endEncoding];
-                    [cb2 encodeSignalEvent:ap_done_ev value:job.done_val];
-                    u64 done_v = job.done_val;
-                    [cb2 addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                        if (done.status == MTLCommandBufferStatusError) {
-                            bump_shared_event(ap_done_ev, done_v);
-                        }
-                    }];
+                    ap_track(cb2, job.done_val);
                     track_drawable_gpu(cb2);
                     fgp_watch(d_real, 2, job.pace_dt);
                     [cb2 presentDrawable:d_real afterMinimumDuration:job.pace_dt];
@@ -4414,16 +4432,10 @@ static void *ap_worker_main(void *unused)
                 }
             }
             if (!ap_signaled && ap_queue) {
-                // Always advance ap_done_ev so ring-slot waits on `queue` never stall.
+                // Retire the slot even when no drawable was available.
                 id<MTLCommandBuffer> cb_nop = [ap_queue commandBuffer];
                 [cb_nop encodeWaitForEvent:ap_ready_ev value:job.ready_val];
-                [cb_nop encodeSignalEvent:ap_done_ev value:job.done_val];
-                u64 done_v = job.done_val;
-                [cb_nop addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                    if (done.status == MTLCommandBufferStatusError) {
-                        bump_shared_event(ap_done_ev, done_v);
-                    }
-                }];
+                ap_track(cb_nop, job.done_val);
                 [cb_nop commit];
             }
             job.out_c = nil;
@@ -4475,16 +4487,8 @@ static void ap_drain(void)
 // as `fg_skipped`) instead of parking the submit thread, which would stall the
 // GPU behind our own pacing.
 //
-// Replacing is only safe while this job's interpolation buffer (already
-// committed on `queue`) does not wait for the stale job's `done_val`. It
-// waits for `wait_val`, the `done_val` of the job two frames back. If that
-// job was itself replaced (two replacements in a row) and the worker has not
-// taken anything at or past it, the only job left that can signal
-// `wait_val` is this one, and this one's `ready_val` comes from the buffer
-// that waits: a cycle on the GPU that ends in a command buffer timeout. So
-// replace only when `wait_val <= ap_taken_done`; otherwise wait until the
-// worker takes the pending job (no GPU dependency, at most one
-// `nextDrawable` timeout). MACBOX_FG_ENQUEUE_BLOCK=1 restores waiting always.
+// Slot reuse is checked before encoding, so the new job never depends on
+// a skipped one. Its completion retires the skipped value too.
 static void ap_enqueue(struct ap_job job)
 {
     static int block_cfg = -1;
@@ -4493,11 +4497,7 @@ static void ap_enqueue(struct ap_job job)
         block_cfg = e && (!strcmp(e, "1") || !strcasecmp(e, "on") || !strcasecmp(e, "true"));
     }
     pthread_mutex_lock(&ap_lock);
-    if (block_cfg) {
-        while (ap_has_job) pthread_cond_wait(&ap_cv, &ap_lock);
-    } else {
-        while (ap_has_job && job.wait_val > ap_taken_done) pthread_cond_wait(&ap_cv, &ap_lock);
-    }
+    while (block_cfg && ap_has_job) pthread_cond_wait(&ap_cv, &ap_lock);
     if (ap_has_job) {
         atomic_fetch_add(&fgp_fg_skipped, 1);
     }
@@ -4566,8 +4566,8 @@ static NTSTATUS present(void *p)
                         int fg_alt = -1;
                         int cur_kind = ui_mode == 0 ? fg_preui_pick(asrc, &fg_alt) : 0;
                         prev_matches = prev_matches && fg_prev_kind == cur_kind;
-                        if (prev_matches) {
-                            int slot = (int)(fg_async_seq & 1ull);
+                        int slot = (int)(fg_async_seq & 1ull);
+                        if (prev_matches && ap_reusable(ap_slot_done_val[slot], 16)) {
                             NSMutableArray *fg_retain = [NSMutableArray new];
                             id<MTLTexture> cur_c = mfx_ensure_private_tex(
                                 &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
@@ -4638,10 +4638,6 @@ static NTSTATUS present(void *p)
                                 id<MTLCommandBuffer> cb_interp = new_command_buffer(queue, 1, @"fg-interp-async");
                                 if (queue_order_event && queue_order_seq > 0) {
                                     order_wait(cb_interp, queue_order_seq);
-                                }
-                                u64 slot_wait_val = ap_slot_done_val[slot];
-                                if (ap_slot_done_val[slot] > 0) {
-                                    [cb_interp encodeWaitForEvent:ap_done_ev value:ap_slot_done_val[slot]];
                                 }
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
                                 if (error_info_level() > 0) fg_blit.label = @"fg-blit-async";
@@ -4782,7 +4778,6 @@ static NTSTATUS present(void *p)
                                 job.pipe = apipe;
                                 job.ready_val = ready_val;
                                 job.done_val = done_val;
-                                job.wait_val = slot_wait_val;
                                 job.pace_dt = pace_dt;
                                 ap_enqueue(job);
 
@@ -4808,7 +4803,10 @@ static NTSTATUS present(void *p)
         // continuous 2x FG without 1-on/1-off oscillation, while still backing off above
         // 115 ms before `[layer nextDrawable]` blocks the single submit thread long enough
         // to starve the GPU (`gpu_gap`) and trigger AGX downclocking.
-        int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
+        // ap_drain waits for submission only. The worker may still be reading
+        // the history or interpolation textures on its own GPU queue.
+        int history_free = ap_reusable(ap_done_seq, 0);
+        int want_fg = (history_free && mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                        && !atomic_load_explicit(&fg_snap_cal, memory_order_relaxed)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
@@ -4867,7 +4865,7 @@ static NTSTATUS present(void *p)
             NSUInteger snap_w = fg_snap_w, snap_h = fg_snap_h;
             fg_snap_w = 0;
             fg_snap_h = 0;
-            if (has_snap && src && pipeline && fg_depth_r32f && fg_motion_snap) {
+            if (history_free && has_snap && src && pipeline && fg_depth_r32f && fg_motion_snap) {
 #if MACBOX_HAVE_MFX_FG
                 if (@available(macOS 26.0, *)) {
                     NSUInteger in_w = snap_w, in_h = snap_h;

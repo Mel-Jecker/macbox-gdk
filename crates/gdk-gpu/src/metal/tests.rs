@@ -1580,19 +1580,20 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
     for (i, r) in [[3u32, 1, 1], [70000, 70000, 1], [2, 2, 1], [5, 1, 1]].iter().enumerate() {
         words[i * 4..i * 4 + 3].copy_from_slice(r);
     }
-    let run = |count: Option<u32>, widest: u32| -> u32 {
+    let dispatch = |records, count: Option<u32>, widest: u32| -> u32 {
         let words = memory.words();
         words[0x100 / 4] = count.unwrap_or(0);
         words[0x200 / 4] = 0;
         let counter = (w.gpu + 0x200).to_le_bytes();
         let mut s = Stream::default();
         let what = stream::Indirect::Dispatch { pipeline: pipeline.handle, threads: pipeline.threads, heaps: (0, 0), arguments: &counter };
-        s.indirect(what, (w.handle, 0), 16, 4, count.map(|_| (w.handle, 0x100)), widest);
+        s.indirect(what, (w.handle, 0), 16, records, count.map(|_| (w.handle, 0x100)), widest);
         let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
         assert_eq!(m.errors(), 0, "a command buffer ended in an error");
         memory.words()[0x200 / 4]
     };
+    let run = |count, widest| dispatch(4, count, widest);
     const WIDE: u32 = 1 << 20;
     const NARROW: u32 = 65_535;
     assert_eq!(run(Some(3), WIDE), 3 + 4, "the first three records, the second run empty");
@@ -1604,6 +1605,14 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
     assert_eq!(run(Some(1), NARROW), NARROW, "narrow mode clamps the same record");
     memory.words()[0] = WIDE + 1;
     assert_eq!(run(Some(1), WIDE), NARROW, "a record past the wide limit falls back to the narrow cap");
+
+    // A single record without a count buffer used to bypass the group limit.
+    // One extra group exposes the bypass without stressing the GPU.
+    let direct = std::env::var("MACBOX_METAL_DIRECT_INDIRECT_COMPUTE").unwrap_or_default();
+    if direct.is_empty() || direct == "0" {
+        memory.words()[0] = NARROW + 1;
+        assert_eq!(dispatch(1, None, NARROW), NARROW, "uncounted dispatch must also clamp");
+    }
 
     // Both direct and indirect dispatches can produce a later argument record,
     // whether annotated with a buffer-write mask or unflagged (conservative).

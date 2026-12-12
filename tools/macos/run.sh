@@ -256,10 +256,8 @@ d MACBOX_DISPATCH_CLAMPS 1
 d MACBOX_BATCH_CLAMPS 1
 d MACBOX_METAL_BC_CASTS 1
 d MACBOX_METAL_FAST_IR nobounds
-# 3: fence-split direct indirect compute only after a buffer-affecting K_BARRIER
-# following a compute write (synchronizes GPU indirect argument buffer reads
-# without the per-pipeline-switch fence overhead of =2).
-d MACBOX_METAL_DIRECT_INDIRECT_COMPUTE 3
+# Apply the GPU work budget to single-record indirect dispatches too.
+d MACBOX_METAL_DIRECT_INDIRECT_COMPUTE 0
 # Commit earlier work before each indirect compute dispatch so it never reads
 # stale GPU-written arguments (geometry flickering in and out).
 d MACBOX_METAL_INDIRECT_COMPUTE_CUT 1

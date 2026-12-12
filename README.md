@@ -104,7 +104,7 @@ Most of these are **already set to their optimal values in `tools/macos/run.sh`*
 | `MACBOX_METAL_MERGE_PASSES` | `0`, `1` | `1` | Merges consecutive compatible render passes to cut Metal encoder overhead. |
 | `MACBOX_METAL_OPT_CB_STORES` | `0`, `1` | `0` | Skip a color store when the immediately following pass clears the same whole unlayered 2D color attachment within the command buffer. |
 | `MACBOX_METAL_INDIRECT_COMPUTE_CUT` | `0`, `1` | `1` | Commits earlier GPU work before each indirect compute dispatch so it never reads stale GPU-written arguments (flickering geometry). `0` keeps the work batched. |
-| `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2`, `3` | `3` | Dispatches single-record uncounted indirect compute directly (`3`: fence-split only after compute write + buffer barrier, `2`: also on pipeline switch, `1`: no fence split, `0`: off). |
+| `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2`, `3` | `0` | Clamp single-record indirect dispatches to the GPU work budget. Nonzero modes bypass the limit for uncounted records (`3` splits at buffer barriers after writes, `2` also on pipeline switches, `1` never splits). |
 | `MACBOX_DSTORAGE_WORKERS` | integer | `6` | Number of async DirectStorage I/O & decompression worker threads. |
 | `MACBOX_DSTORAGE_ORDER` | `0`, `1` | `1` | Preserves enqueue order for held DirectStorage reads into physical pages. |
 | `MACBOX_DSTORAGE_OPTIONS` | `0`, `1` | `1` | Honors DirectStorage queues created with auto-submit disabled. |
@@ -284,7 +284,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_METAL_RES_BARRIER` | `0`, `1` | `1` | Resource-scoped Metal barriers instead of global barriers where safe. |
 | `MACBOX_METAL_TBDR_PIPELINE` | `0`, `1` | `1` | Pipeline TBDR render passes on Apple Silicon. |
 | `MACBOX_METAL_MERGE_PASSES` | `0`, `1` | `1` | Merge consecutive compatible render passes. |
-| `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2`, `3` | `3` | Direct dispatch for single-record uncounted indirect compute (`3`: barrier-only fence split, `2`: dirty+pipe-switch fence split, `1`: no fence split, `0`: off). |
+| `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2`, `3` | `0` | Clamp single-record indirect dispatches to the GPU work budget. Nonzero modes bypass the limit for uncounted records (`3` splits at buffer barriers after writes, `2` also on pipeline switches, `1` never splits). |
 | `MACBOX_METAL_SHARED_ORDER` | `0`, `1` | `0` | `1` orders command buffers on the queue by waiting on the shared event, as before. By default they wait on a plain event, which leaves no GPU idle time between them; a GPU fault then switches to the shared event. |
 | `MACBOX_METAL_HW_RT` | `0`, `1` | `0` | Experimental Metal hardware BLAS/TLAS acceleration structure builder. |
 | `MACBOX_METAL_HW_RT_SHADERS` | `0`, `1` | `0` | Route eligible RT shader sites to Metal hardware `RayQuery` (requires `MACBOX_METAL_HW_RT=1`). |
