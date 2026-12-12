@@ -787,6 +787,9 @@ fn workers() -> Option<&'static rayon::ThreadPool> {
             match rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .thread_name(|i| format!("texture worker {i}"))
+                .start_handler(|_| {
+                    let _ = crate::promote_current_thread_qos(false);
+                })
                 .build()
             {
                 Ok(pool) => Some(pool),

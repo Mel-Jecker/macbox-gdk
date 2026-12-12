@@ -325,6 +325,7 @@ mod lds_order_tests;
 mod lds_rounds_tests;
 mod lockstep;
 mod lower;
+mod meshexact;
 #[cfg(test)]
 mod clean_tests;
 #[cfg(test)]
@@ -1154,6 +1155,17 @@ pub struct Options {
     /// barrier instead of one each (`bitcode::opt::barriers`; exact). Off by
     /// default (`MACBOX_HALVES_COALESCE=1`). The shader cache keys on it. Mac.
     pub halves_coalesce: bool,
+    /// Selective Apple-Silicon-safe fast-math: LLVM 3.7 `UnsafeAlgebra | NSZ | ARCP`
+    /// flags (omitting `nnan`/`ninf`), same-block `FMad` contraction, and BVH
+    /// triangle `ray.inv` reuse outside `strict_fp_insts` (`SV_Position`,
+    /// `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`, NaN/Inf checks, and
+    /// pinned slab tests stay IEEE-exact). The shader cache keys on it. Mac.
+    pub fast_fp: bool,
+    /// Recover exact runtime vertex/primitive counts for mesh shaders from the
+    /// thread-0 allocation request (`s_sendmsg` 9) and emit `setMeshOutputCounts`
+    /// at its dominating block instead of reserving declared maxima on TBDR.
+    /// The shader cache keys on it. Mac.
+    pub mesh_exact: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1736,6 +1748,8 @@ fn emit_form_with(
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
             coalesce_read_misses: options.coalesce_read_misses,
+            fast_fp: options.fast_fp,
+            mesh_exact: options.mesh_exact,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

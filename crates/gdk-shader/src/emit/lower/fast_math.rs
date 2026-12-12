@@ -399,4 +399,166 @@ impl Lower<'_> {
         }
         false
     }
+
+    /// Compact bit-exact lowering of `v_cmp_class_f32` for constant class
+    /// masks (NaN, ±Inf, ±0, finite, normal, denormal), replacing the ~30-op
+    /// general bitfield dispatch with 1–4 pure integer bit ops (avoiding
+    /// `dx.op.isSpecialFloat`, whose `IsNormal` opcode 11 crashes Apple's
+    /// `libmetalirconverter`, and staying immune to DAZ/fast-math flags).
+    pub(super) fn f32_class_test(&mut self, block: usize, x: V, mask: u32) -> Option<V> {
+        const SIGN: u32 = 0x8000_0000;
+        const INF: u32 = 0x7F80_0000;
+        const QUIET_NAN: u32 = 0x7FC0_0000;
+        const MIN_NORMAL: u32 = 0x0080_0000;
+        let cmp = |l: &mut Self, p, value, constant| {
+            let k = l.s.m.i32(constant);
+            l.s.m.cmp(block, p, value, k)
+        };
+        let magnitude = |l: &mut Self| {
+            let clear_sign = l.s.m.i32(!SIGN);
+            l.s.m.bin(block, Bin::And, x, clear_sign)
+        };
+        let range = |l: &mut Self, value, start, end| {
+            let first = l.s.m.i32(start);
+            let offset = l.s.m.bin(block, Bin::Sub, value, first);
+            cmp(l, pred::IULT, offset, end - start)
+        };
+        Some(match mask {
+            0x003 => {
+                // Both NaNs: |x| > INF.
+                let abs = magnitude(self);
+                cmp(self, pred::IUGT, abs, INF)
+            }
+            0x204 => {
+                // Both infinities: |x| == INF.
+                let abs = magnitude(self);
+                cmp(self, pred::EQ, abs, INF)
+            }
+            0x1F8 => {
+                // All finite classes: |x| < INF.
+                let abs = magnitude(self);
+                cmp(self, pred::IULT, abs, INF)
+            }
+            0x108 => {
+                // Both normals: MIN_NORMAL <= |x| < INF.
+                let abs = magnitude(self);
+                range(self, abs, MIN_NORMAL, INF)
+            }
+            0x207 => {
+                // NaN or ±Inf: |x| >= INF.
+                let abs = magnitude(self);
+                cmp(self, pred::IUGE, abs, INF)
+            }
+            0x007 | 0x203 => {
+                // NaN or one signed infinity.
+                let abs = magnitude(self);
+                let nan = cmp(self, pred::IUGT, abs, INF);
+                let inf = cmp(
+                    self,
+                    pred::EQ,
+                    x,
+                    INF | if mask == 0x007 { SIGN } else { 0 },
+                );
+                self.s.m.bin(block, Bin::Or, nan, inf)
+            }
+            0x004 => cmp(self, pred::EQ, x, SIGN | INF),
+            0x200 => cmp(self, pred::EQ, x, INF),
+            0x020 => cmp(self, pred::EQ, x, SIGN),
+            0x040 => cmp(self, pred::EQ, x, 0),
+            0x060 => {
+                let abs = magnitude(self);
+                cmp(self, pred::EQ, abs, 0)
+            }
+            0x001 => {
+                let abs = magnitude(self);
+                range(self, abs, INF + 1, QUIET_NAN)
+            }
+            0x002 => {
+                let abs = magnitude(self);
+                cmp(self, pred::IUGE, abs, QUIET_NAN)
+            }
+            0x008 => range(self, x, SIGN | MIN_NORMAL, SIGN | INF),
+            0x100 => range(self, x, MIN_NORMAL, INF),
+            0x010 => range(self, x, SIGN | 1, SIGN | MIN_NORMAL),
+            0x080 => range(self, x, 1, MIN_NORMAL),
+            0x090 => {
+                let abs = magnitude(self);
+                range(self, abs, 1, MIN_NORMAL)
+            }
+            _ => return None,
+        })
+    }
+
+    /// Lowers `v_cmp_class_{f32,f16}`: bit `k` of `src1` tests class `k`
+    /// (sNaN, qNaN, -inf, -normal, -denorm, -0, +0, +denorm, +normal, +inf).
+    pub(super) fn lower_cmp_class(&mut self, c: usize, inst: &Inst, f16: bool) -> Result<V, Why> {
+        let x = if f16 {
+            let Fields::Valu(v) = &inst.fields else {
+                unreachable!()
+            };
+            let mut h = self.half_src(inst, 0)?;
+            if v.abs & 1 != 0 {
+                let m = self.s.m.i32(0x7FFF);
+                h = self.s.m.bin(c, Bin::And, h, m);
+            }
+            if v.neg & 1 != 0 {
+                let s = self.s.m.i32(0x8000);
+                h = self.s.m.bin(c, Bin::Xor, h, s);
+            }
+            h
+        } else {
+            let x = self.fsrc(inst, 0)?;
+            self.as_int(x)
+        };
+        let mask = self.src(inst, 1)?;
+        if !f16
+            && let Some(test) = self.s.m.int_value(mask)
+            && let Some(fast) = self.f32_class_test(c, x, test as u32 & 0x3FF)
+        {
+            return Ok(fast);
+        }
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
+            (10, 15, 0x1F, 0x03FF, 0x0200)
+        } else {
+            (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
+        };
+        let (k_exp, k_sign, k_emax, mant, quiet) = (
+            k(self, exp_sh),
+            k(self, sign_sh),
+            k(self, exp_mask),
+            k(self, mant_mask),
+            k(self, quiet_bit),
+        );
+        let e = self.s.m.bin(c, Bin::LShr, x, k_exp);
+        let e = self.s.m.bin(c, Bin::And, e, k_emax);
+        let m = self.s.m.bin(c, Bin::And, x, mant);
+        let neg = self.s.m.bin(c, Bin::LShr, x, k_sign);
+        let zero = k(self, 0);
+        let (e0, emax) = (
+            self.s.m.cmp(c, pred::EQ, e, zero),
+            self.s.m.cmp(c, pred::EQ, e, k_emax),
+        );
+        let m0 = self.s.m.cmp(c, pred::EQ, m, zero);
+        let q = self.s.m.bin(c, Bin::And, x, quiet);
+        let q = self.s.m.cmp(c, pred::NE, q, zero);
+        // Positive classes 6-9; negative ones are 11 minus those.
+        let (normal, inf, zero_c, denorm) = (k(self, 8), k(self, 9), k(self, 6), k(self, 7));
+        let t = self.s.m.select(c, m0, zero_c, denorm);
+        let t = self.s.m.select(c, e0, t, normal);
+        let t = self.s.m.select(c, emax, inf, t);
+        let eleven = k(self, 11);
+        let mirrored = self.s.m.bin(c, Bin::Sub, eleven, t);
+        let is_neg = self.s.m.cmp(c, pred::NE, neg, zero);
+        let t = self.s.m.select(c, is_neg, mirrored, t);
+        let (one, snan) = (k(self, 1), k(self, 0));
+        let nan_class = self.s.m.select(c, q, one, snan);
+        let yes = self.s.m.bool(true);
+        let nan = self.s.m.bin(c, Bin::Xor, m0, yes);
+        let nan = self.s.m.bin(c, Bin::And, nan, emax);
+        let t = self.s.m.select(c, nan, nan_class, t);
+        let bit = self.s.m.bin(c, Bin::LShr, mask, t);
+        let bit = self.s.m.bin(c, Bin::And, bit, one);
+        Ok(self.s.m.cmp(c, pred::NE, bit, zero))
+    }
 }

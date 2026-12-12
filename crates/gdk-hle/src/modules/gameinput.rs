@@ -581,6 +581,9 @@ struct State {
     /// Smoothed keyboard steering axis (`left_x`) and previous poll timestamp.
     steer_x: f32,
     last_steer_us: u64,
+    /// Whether keyboard steering ramps (`MACBOX_KEYMAP=pc`, unless
+    /// `MACBOX_STEER_RAMP=0`).
+    steer_ramp: bool,
 }
 
 pub struct Hub {
@@ -628,6 +631,7 @@ impl Hub {
                 mac: mac::Mac::default(),
                 steer_x: 0.0,
                 last_steer_us: 0,
+                steer_ramp: pc_keymap_enabled() && steer_ramp_enabled(),
             }),
             returned: Condvar::new(),
         }));
@@ -751,20 +755,7 @@ impl State {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| {
-            let mut kb = fallback(&keys);
-            if pc_keymap_enabled() && steer_ramp_enabled() {
-                let dt_s = if self.last_steer_us != 0 {
-                    (now.saturating_sub(self.last_steer_us) as f32 * 1e-6).clamp(0.001, 0.1)
-                } else {
-                    0.008
-                };
-                self.steer_x = ramp_steer(self.steer_x, kb.left_x, dt_s);
-                kb.left_x = self.steer_x;
-            } else {
-                self.steer_x = kb.left_x;
-            }
-            self.last_steer_us = now;
-            let base = merge_pad(kb, mouse);
+            let base = self.keyboard_pad(&keys, mouse, now);
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
                 return merge_pad(base, fallback(scripted));
@@ -781,6 +772,25 @@ impl State {
         );
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
+    }
+
+    /// The keyboard's stand-in pad: the keys, with steering ramped when
+    /// `steer_ramp` is on, and the mouse.
+    fn keyboard_pad(&mut self, keys: &[KeyState], mouse: PadState, now: u64) -> PadState {
+        let mut kb = fallback(keys);
+        if self.steer_ramp {
+            let dt_s = if self.last_steer_us != 0 {
+                (now.saturating_sub(self.last_steer_us) as f32 * 1e-6).clamp(0.001, 0.1)
+            } else {
+                0.008
+            };
+            self.steer_x = ramp_steer(self.steer_x, kb.left_x, dt_s);
+            kb.left_x = self.steer_x;
+        } else {
+            self.steer_x = kb.left_x;
+        }
+        self.last_steer_us = now;
+        merge_pad(kb, mouse)
     }
 
     /// macOS port: [`State::poll`] with `MACBOX_ONE_PAD` (gameinput_mac.rs):
@@ -801,7 +811,7 @@ impl State {
             let _ = self.mac.latch(slot, None, now);
             self.update(devices, slot, None, now, &mut events);
         }
-        let base = merge_pad(fallback(&keys), mouse);
+        let base = self.keyboard_pad(&keys, mouse, now);
         #[cfg(any(test, feature = "diagnostics"))]
         let base = if scripted.is_empty() {
             base
@@ -1866,9 +1876,13 @@ mod host {
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.watch.rumble(slot, low, high, now());
-            // macOS port: `MACBOX_PAD_RUMBLE=0` drops it; not while
-            // `MACBOX_PAD_REARM` re-arms XInput.
-            if super::mac::rumble_dropped() || !self.rearm.rumble(slot, low, high, now()) {
+            // macOS port: `MACBOX_PAD_RUMBLE=0` drops it; a pad the Metal
+            // backend reads through GameController takes it natively; not
+            // while `MACBOX_PAD_REARM` re-arms XInput.
+            if super::mac::rumble_dropped()
+                || gdk_gpu::metal_rumble_gamepad(slot, low, high)
+                || !self.rearm.rumble(slot, low, high, now())
+            {
                 return;
             }
             let speeds = XINPUT_VIBRATION {
@@ -2205,8 +2219,24 @@ mod tests {
         assert_eq!(host.lock().unwrap().rumble.len(), 1);
     }
 
-    /// Off (the default), the stand-in has no motors and its rumble goes
-    /// nowhere.
+    /// With `MACBOX_ONE_PAD` the keyboard's steering ramps as it does without
+    /// it (`MACBOX_KEYMAP=pc`): a steering key held from rest turns the stick
+    /// part of the way at the first reading.
+    #[test]
+    fn the_one_pad_ramps_keyboard_steering() {
+        let (hub, host) = fake_with(true);
+        hub.state().steer_ramp = true;
+        host.lock().unwrap().keys = vec![key(b'D')];
+        hub.poll();
+        let left_x = match &hub.state().slots[FALLBACK].history.back().unwrap().value {
+            Value::Pad(p) => p.left_x,
+            Value::Keys(_) => unreachable!(),
+        };
+        assert!(left_x > 0.0 && left_x < 1.0, "steering ramps: {left_x}");
+    }
+
+    /// Without `MACBOX_ONE_PAD`, the stand-in has no motors and its rumble
+    /// goes nowhere.
     #[test]
     fn without_one_pad_the_stand_in_has_no_rumble() {
         let (hub, host) = fake();

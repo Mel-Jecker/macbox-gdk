@@ -56,6 +56,8 @@ mod census_fast;
 mod census_maps;
 #[cfg(windows)]
 mod composite;
+#[cfg(any(windows, test))]
+pub(crate) mod fg_auto;
 #[cfg(windows)]
 mod compute;
 pub mod console;
@@ -72,6 +74,8 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+/// Thread-safe RGBA8 overlay compositor for user-supplied MacBox plugins.
+pub mod plugin_overlay;
 // mac: `MACBOX_MASK_COUNT=1`, log only.
 mod mask_count;
 // mac: `MACBOX_DRAIN_BEFORE` (default off): commit command buffer before named
@@ -275,6 +279,13 @@ pub fn metal_poll_mouse() -> Option<(f64, f64, f64, u32, bool)> {
 #[cfg(windows)]
 pub fn metal_poll_gamepad(slot: usize) -> Option<(u32, f32, f32, f32, f32, f32, f32)> {
     metal::metal()?.poll_gamepad(slot)
+}
+
+/// Sets a native controller's motor levels. Returns whether the slot was last
+/// polled through GameController, even if the device has no haptic actuators.
+#[cfg(windows)]
+pub fn metal_rumble_gamepad(slot: usize, low: u16, high: u16) -> bool {
+    metal::metal().is_some_and(|metal| metal.rumble_gamepad(slot, low, high))
 }
 
 /// Removes the direct-mapped Metal physical-page reservation starting at `base`.

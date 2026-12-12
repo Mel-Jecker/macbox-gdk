@@ -436,6 +436,10 @@ impl Lower<'_> {
                         let dhi = l.s.m.bin(blk, Bin::Sub, b[3 + a], ray.origin[a]);
                         let tlo = l.s.m.bin(blk, Bin::Mul, dlo, ray.inv[a]);
                         let thi = l.s.m.bin(blk, Bin::Mul, dhi, ray.inv[a]);
+                        l.s.m.mark_strict_fp(dlo);
+                        l.s.m.mark_strict_fp(dhi);
+                        l.s.m.mark_strict_fp(tlo);
+                        l.s.m.mark_strict_fp(thi);
                         let n = l.s.m.select(blk, inv_pos[a], tlo, thi);
                         let x = l.s.m.select(blk, inv_pos[a], thi, tlo);
                         // Hardware FMax/FMin (IEEE minNum/maxNum) drops NaN from
@@ -463,6 +467,10 @@ impl Lower<'_> {
                         let dhi = l.s.m.bin(blk, Bin::Sub, b[3 + a], ray.origin[a]);
                         let tlo = l.s.m.bin(blk, Bin::Mul, dlo, ray.inv[a]);
                         let thi = l.s.m.bin(blk, Bin::Mul, dhi, ray.inv[a]);
+                        l.s.m.mark_strict_fp(dlo);
+                        l.s.m.mark_strict_fp(dhi);
+                        l.s.m.mark_strict_fp(tlo);
+                        l.s.m.mark_strict_fp(thi);
                         let mut n = l.s.m.select(blk, inv_pos[a], tlo, thi);
                         let mut x = l.s.m.select(blk, inv_pos[a], thi, tlo);
                         // A ray in the plane (0 * inf) is not bounded by it.
@@ -604,8 +612,14 @@ impl Lower<'_> {
             [l.s.m.select(c, neg, y, x), l.s.m.select(c, neg, x, y), z]
         };
         let d = perm(self, ray.dir);
-        let one = self.s.m.f32(1.0f32.to_bits());
-        let sz = self.s.m.bin(c, Bin::SDiv, one, d[2]);
+        let sz = if self.x.mac.fast_fp {
+            // Reuse the precomputed inverse direction already in registers
+            // instead of issuing a 20-cycle IEEE division.
+            by(self, ray.inv, [0, 1, 2])
+        } else {
+            let one = self.s.m.f32(1.0f32.to_bits());
+            self.s.m.bin(c, Bin::SDiv, one, d[2])
+        };
         let sx = self.s.m.bin(c, Bin::Mul, d[0], sz);
         let sy = self.s.m.bin(c, Bin::Mul, d[1], sz);
         let fast = self.x.mac.fast_math;

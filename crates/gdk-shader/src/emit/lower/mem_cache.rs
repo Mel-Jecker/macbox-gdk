@@ -287,12 +287,12 @@ impl Lower<'_> {
         m = self.s.m.bin(c, Bin::And, m, valid);
         let zero = self.s.m.i32(0);
         let cur = self.mem_cache.cur_miss.expect("coalesce active");
+        // Last-miss-wins saves 2 ALU ops per page walk while still recording a
+        // valid non-block-0 uncovered page-table entry on exit.
         let next = if cur == zero {
             self.s.m.select(c, m, entry, zero)
         } else {
-            let empty = self.s.m.cmp(c, pred::EQ, cur, zero);
-            let take = self.s.m.bin(c, Bin::And, m, empty);
-            self.s.m.select(c, take, entry, cur)
+            self.s.m.select(c, m, entry, cur)
         };
         self.mem_cache.cur_miss = Some(next);
         self.mem_cache.had_coalesced_read_miss = true;

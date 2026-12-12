@@ -8,6 +8,7 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{self, Ordering::Relaxed};
 
 use gdk_formats::texture;
 
@@ -898,10 +899,97 @@ struct Resource {
     /// The creation's initial state and clear value, for the host texture.
     #[cfg(windows)]
     made_with: (u32, Option<[u32; 5]>),
-    /// The title mapped this texture to read it (`Map` with a read range
-    /// that is null or not empty): what the GPU writes to it is copied back
-    /// to title memory ([`crate::texback`]), as for the kinds named there.
-    read_mapped: std::sync::atomic::AtomicBool,
+    /// How the title maps this texture to read it (`Map` with a read range
+    /// that is null or not empty): while warm, what the GPU writes to it is
+    /// copied back to title memory ([`crate::texback`]), as for the kinds
+    /// named there.
+    read_maps: ReadMaps,
+}
+
+/// How a title texture is mapped to be read (`Map` with a read range that
+/// is null or not empty, and a pointer out): whether a read map is open now
+/// and the frame of the last read map or of the unmap that closed it.
+/// While warm (open, or closed at most [`read_grace`] frames ago) GPU writes to
+/// it are copied back; a texture read again after that is cold and caught
+/// up once at its map (`crate::texback::catch_up_metal`), as its first read map is.
+#[derive(Default)]
+pub(crate) struct ReadMaps {
+    /// Maps not yet unmapped, read or not (D3D12 counts them alike).
+    maps: atomic::AtomicU32,
+    /// A read map came since `maps` was last 0.
+    open: atomic::AtomicBool,
+    /// The frame of the last read map or closing unmap, plus 1 (0: never).
+    last: atomic::AtomicU64,
+    /// Maps not to be read (an empty read range) not yet unmapped: maps
+    /// to write, whose `Unmap` with a null written range wrote.
+    writes: atomic::AtomicU32,
+    /// When the CPU last wrote through a map, in the order of
+    /// `crate::metal::texture::write_order` (0: never).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    cpu: atomic::AtomicU64,
+}
+
+impl ReadMaps {
+    /// A `Map` in `frame`; `reads` if it maps to be read. Whether it is a
+    /// read map of a cold texture (to catch up).
+    pub(crate) fn map(&self, reads: bool, frame: u64, grace: u64) -> bool {
+        let cold = reads && !self.warm(frame, grace);
+        self.maps.fetch_add(1, Relaxed);
+        if reads {
+            self.open.store(true, Relaxed);
+            self.last.store(frame.saturating_add(1), Relaxed);
+        } else {
+            self.writes.fetch_add(1, Relaxed);
+        }
+        cold
+    }
+
+    /// An `Unmap` in `frame` with its written range: `None` if null, else
+    /// whether it is not empty. The last one closes an open read map.
+    /// Whether the CPU wrote: a range not empty, or a null one closing a
+    /// map to write. A null one after a read map is how titles close what
+    /// they only read, though D3D12 lets it mean the whole subresource.
+    pub(crate) fn unmap(&self, frame: u64, written: Option<bool>) -> bool {
+        let was = self.maps.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1));
+        if was == Ok(1) && self.open.swap(false, Relaxed) {
+            self.last.store(frame.saturating_add(1), Relaxed);
+        }
+        let to_write = self.writes.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+        written.unwrap_or(to_write)
+    }
+
+    /// The CPU wrote through a map at `order`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn cpu_wrote(&self, order: u64) {
+        self.cpu.fetch_max(order, Relaxed);
+    }
+
+    /// When the CPU last wrote through a map (0: never).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn cpu_order(&self) -> u64 {
+        self.cpu.load(Relaxed)
+    }
+
+    /// Whether GPU writes in `frame` are copied back: a read map open, or
+    /// one closed at most `grace` frames ago.
+    pub(crate) fn warm(&self, frame: u64, grace: u64) -> bool {
+        let last = self.last.load(Relaxed);
+        self.open.load(Relaxed) || (last != 0 && frame.saturating_add(1).saturating_sub(last) <= grace)
+    }
+
+    /// Whether it was ever mapped to be read.
+    pub(crate) fn ever(&self) -> bool {
+        self.last.load(Relaxed) != 0
+    }
+}
+
+/// Frames a texture stays copied back after its last read map closes
+/// (`MACBOX_TEXTURE_BACK_GRACE`, default 120).
+pub(crate) fn read_grace() -> u64 {
+    static GRACE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *GRACE.get_or_init(|| {
+        std::env::var("MACBOX_TEXTURE_BACK_GRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(120)
+    })
 }
 
 /// A title texture's host copy and the state it is in. The title's barriers
@@ -1675,10 +1763,16 @@ pub(crate) fn texture_desc(this: This) -> Option<[u32; 14]> {
     Some(words)
 }
 
-/// Whether the title mapped texture `this` to read it (`map`).
+/// Whether GPU writes to texture `this` are copied back as the title maps
+/// it to read it (`map`): on Metal while warm ([`ReadMaps`],
+/// a cold map is caught up), elsewhere once it was ever mapped so.
 #[cfg(windows)]
 pub(crate) fn read_mapped(this: This) -> bool {
-    !this.is_null() && resource(this).read_mapped.load(std::sync::atomic::Ordering::Relaxed)
+    if this.is_null() {
+        return false;
+    }
+    let maps = &resource(this).read_maps;
+    if crate::metal::on() { maps.warm(crate::frame::current(), read_grace()) } else { maps.ever() }
 }
 
 /// Width, height and format of title texture `this` if it is a 2D texture
@@ -2450,7 +2544,7 @@ fn hand_out_resource(
         #[cfg(windows)]
         // SAFETY: the title passes a whole clear value (or null).
         made_with: (state, (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() })),
-        read_mapped: std::sync::atomic::AtomicBool::new(false),
+        read_maps: ReadMaps::default(),
     });
     #[cfg(windows)]
     if desc.dimension == BUFFER {
@@ -3016,7 +3110,8 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// `out` only asks for residency. A texture mapped to be read (a read range
 /// that is null or not empty, D3D12's `pReadRange`) is noted: the CPU reads
 /// what the GPU wrote there, which lands in title memory only when copied
-/// back ([`read_mapped`]).
+/// back ([`read_mapped`]). On Metal a cold one first catches up what the GPU
+/// wrote while it was not copied back ([`crate::texback::catch_up_metal`]).
 extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
     let reads = read.is_null() || {
         // SAFETY: a read range is two pointer-sized words (begin, end).
@@ -3024,15 +3119,27 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
         end > begin
     };
     let r = resource(this);
-    if reads && r.desc.dimension != BUFFER && !r.read_mapped.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::info!(
-            width = r.desc.width,
-            height = r.desc.height,
-            format = r.desc.format,
-            layout = r.desc.layout,
-            resource = ?this,
-            "a texture mapped to be read: GPU writes to it are copied back"
-        );
+    if r.desc.dimension != BUFFER {
+        // A map with no pointer out only asks for residency: nothing to read.
+        let reads = reads && !out.is_null();
+        let first = reads && !r.read_maps.ever();
+        let cold = r.read_maps.map(reads, crate::frame::current(), read_grace());
+        if first {
+            tracing::info!(
+                width = r.desc.width,
+                height = r.desc.height,
+                format = r.desc.format,
+                layout = r.desc.layout,
+                resource = ?this,
+                "a texture mapped to be read: GPU writes to it are copied back"
+            );
+        }
+        #[cfg(windows)]
+        if cold && crate::metal::on() && crate::texback::wanted(this) {
+            crate::texback::catch_up_metal(this);
+        }
+        #[cfg(not(windows))]
+        let _ = cold;
     }
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
@@ -3040,7 +3147,27 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
     }
     S_OK
 }
-extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
+/// A texture the CPU wrote (see [`ReadMaps::unmap`]) is newer in title
+/// memory than what the GPU wrote before: a later cold read map leaves it.
+extern "system" fn unmap(this: This, _sub: u32, written: *const c_void) {
+    let written = (!written.is_null()).then(|| {
+        // SAFETY: a written range is two pointer-sized words (begin, end).
+        let [begin, end] = unsafe { written.cast::<[usize; 2]>().read_unaligned() };
+        end > begin
+    });
+    let r = resource(this);
+    if r.desc.dimension != BUFFER && r.read_maps.unmap(crate::frame::current(), written) {
+        #[cfg(windows)]
+        r.read_maps.cpu_wrote(crate::metal::texture::write_order());
+    }
+}
+
+/// When the CPU last wrote texture `this` through a map, in the order of
+/// `crate::metal::texture::write_order` (0: never).
+#[cfg(windows)]
+pub(crate) fn cpu_write_order(this: This) -> u64 {
+    if this.is_null() { 0 } else { resource(this).read_maps.cpu_order() }
+}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
@@ -3154,6 +3281,17 @@ pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) ->
 /// [`test_texture`] with `mips` levels.
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture_mips(width: u64, height: u32, format: u32, layout: u32, mips: u16) -> This {
+    test_texture_with(width, height, format, layout, mips, 0)
+}
+
+/// [`test_texture`] with D3D12 resource `flags` (e.g. 2, depth-stencil).
+#[cfg(all(test, windows))]
+pub(crate) fn test_texture_flags(width: u64, height: u32, format: u32, layout: u32, flags: u32) -> This {
+    test_texture_with(width, height, format, layout, 1, flags)
+}
+
+#[cfg(all(test, windows))]
+fn test_texture_with(width: u64, height: u32, format: u32, layout: u32, mips: u16, flags: u32) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -3172,7 +3310,7 @@ pub(crate) fn test_texture_mips(width: u64, height: u32, format: u32, layout: u3
         sample_count: 1,
         sample_quality: 0,
         layout,
-        flags: 0,
+        flags,
     };
     let mut out = std::ptr::null();
     let hr = create_committed(
@@ -3229,6 +3367,65 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A texture mapped once and read every frame stays copied back; one
+    /// mapped, read and unmapped every frame too; one read rarely is copied
+    /// back until `grace` frames after its unmap, then its next read map is
+    /// cold (caught up) and warms it again. Maps that do not read (no read
+    /// range, or residency only) neither warm it nor count as cold.
+    #[test]
+    fn read_maps_stay_warm_while_read_and_cool_after_the_grace() {
+        const GRACE: u64 = 3;
+        let kept = ReadMaps::default();
+        assert!(!kept.warm(0, GRACE) && !kept.ever(), "never mapped");
+        assert!(kept.map(true, 0, GRACE), "the first read map is cold");
+        assert!((0..1000).all(|f| kept.warm(f, GRACE)), "mapped once, never unmapped");
+
+        let each = ReadMaps::default();
+        for frame in 10..20 {
+            assert_eq!(each.map(true, frame, GRACE), frame == 10, "frame {frame}");
+            each.unmap(frame, None);
+            assert!(each.warm(frame + 1, GRACE));
+        }
+
+        let rare = ReadMaps::default();
+        assert!(rare.map(true, 100, GRACE));
+        rare.unmap(101, None);
+        assert!(rare.warm(101 + GRACE, GRACE), "inside the grace");
+        assert!(!rare.warm(102 + GRACE, GRACE), "past the grace");
+        assert!(rare.map(true, 200, GRACE), "read again past the grace: cold");
+        assert!(rare.warm(200, GRACE));
+
+        let nested = ReadMaps::default();
+        nested.map(true, 0, GRACE);
+        assert!(!nested.map(true, 0, GRACE), "a second map while open is warm");
+        nested.unmap(1, None);
+        assert!(nested.warm(50, GRACE), "one map still open");
+        nested.unmap(50, None);
+        assert!(!nested.warm(51 + GRACE, GRACE));
+        nested.unmap(60, None);
+        assert!(!nested.warm(60, GRACE), "an unmap too many does not reopen it");
+
+        let writes = ReadMaps::default();
+        assert!(!writes.map(false, 0, GRACE), "a write map is never cold");
+        assert!(!writes.warm(0, GRACE) && !writes.ever(), "nor warms it");
+        assert!(writes.unmap(0, None), "a null written range closing a map to write wrote");
+
+        // What an unmap wrote: a range not empty, or a null one closing a
+        // map to write; not a null one closing a read map, nor an empty one.
+        let wrote = ReadMaps::default();
+        wrote.map(true, 0, GRACE);
+        assert!(!wrote.unmap(0, None), "a read map closed with a null range");
+        wrote.map(true, 0, GRACE);
+        assert!(wrote.unmap(0, Some(true)), "a read map closed with a range written");
+        wrote.map(false, 0, GRACE);
+        assert!(!wrote.unmap(0, Some(false)), "a map to write closed with an empty range");
+        assert!(!wrote.unmap(0, None), "an unmap too many");
+        assert_eq!(wrote.cpu_order(), 0);
+        wrote.cpu_wrote(7);
+        wrote.cpu_wrote(5);
+        assert_eq!(wrote.cpu_order(), 7, "the latest write is kept");
+    }
 
     #[cfg(windows)]
     #[test]
@@ -4376,6 +4573,182 @@ mod tests {
         drop(keep);
         m.release(src.handle);
         for r in [image, h] {
+            assert_eq!(slot::<Release>(r, 0x10)(r), 0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cpu_write_to_an_unordered_texture_is_not_replaced_by_an_older_gpu_copy() {
+        let Some(m) = crate::metal::metal() else {
+            eprintln!("SKIPPED a_cpu_write_to_an_unordered_texture_is_not_replaced_by_an_older_gpu_copy: no Metal bridge");
+            return;
+        };
+        crate::texback::force(true);
+        let null = std::ptr::null();
+        let h = heap(1 << 20);
+        let desc = ResourceDesc { flags: UNORDERED, ..texture(64, 64, 16, 1) };
+        let mut r = null;
+        assert_eq!(create_placed(null, h, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut r), S_OK);
+        let (_, at, size) = title_texture(r).expect("texture memory");
+
+        // Establish an older, known GPU image, then complete it before the
+        // CPU's later write. No command writes this texture after that write.
+        let pitch = 64 * 8usize;
+        let src = m.new_buffer(pitch * 64).expect("staging");
+        // SAFETY: the buffer contains at least `pitch * 64` writable bytes.
+        unsafe { std::ptr::write_bytes(src.cpu as *mut u8, 0x3c, pitch * 64) };
+        let mt = crate::metal::texture::texture(r).expect("Metal texture");
+        let mut stream = crate::metal::Stream::default();
+        stream.upload(src.handle, 0, pitch as u64, (pitch * 64) as u64, mt.handle, 0, 0, [0, 0, 0], [64, 64, 1]);
+        let serial = m.submit(&mut stream).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+
+        let no_read = [0usize, 0];
+        let mut out = std::ptr::null_mut();
+        assert_eq!(map(r, 0, no_read.as_ptr().cast(), &mut out), S_OK);
+        assert_eq!(out as usize, at);
+        // SAFETY: `out` maps this texture's `size` bytes.
+        unsafe { std::ptr::write_bytes(out, 0xcd, size) };
+        unmap(r, 0, std::ptr::null());
+        assert_eq!(map(r, 0, null.cast(), &mut out), S_OK);
+        // SAFETY: the read map still covers this texture's `size` bytes.
+        let observed = unsafe { std::slice::from_raw_parts(out, size) }.to_vec();
+        unmap(r, 0, std::ptr::null());
+        crate::texback::force(false);
+        m.release(src.handle);
+        for item in [r, h] {
+            assert_eq!(slot::<Release>(item, 0x10)(item), 0);
+        }
+        assert!(observed.iter().all(|&b| b == 0xcd), "read map overwrote newer CPU data");
+    }
+
+    /// The other order: the CPU writes the texture through a map, then the
+    /// GPU writes it (a copy into it); the first read map catches up the
+    /// GPU's, the newer.
+    #[cfg(windows)]
+    #[test]
+    fn a_gpu_write_after_the_cpus_is_caught_up_on_read() {
+        let Some(m) = crate::metal::metal() else {
+            eprintln!("SKIPPED a_gpu_write_after_the_cpus_is_caught_up_on_read: no Metal bridge");
+            return;
+        };
+        crate::texback::force(true);
+        let null = std::ptr::null();
+        let h = heap(1 << 20);
+        let desc = ResourceDesc { flags: UNORDERED, ..texture(64, 64, 16, 1) };
+        let mut r = null;
+        assert_eq!(create_placed(null, h, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut r), S_OK);
+        let (layout, _, size) = title_texture(r).expect("texture memory");
+        let mt = crate::metal::texture::texture(r).expect("Metal texture");
+
+        let no_read = [0usize, 0];
+        let mut out = std::ptr::null_mut();
+        assert_eq!(map(r, 0, no_read.as_ptr().cast(), &mut out), S_OK);
+        // SAFETY: `out` maps this texture's `size` bytes.
+        unsafe { std::ptr::write_bytes(out, 0xcd, size) };
+        unmap(r, 0, std::ptr::null());
+
+        let pitch = 64 * 8usize;
+        let src = m.new_buffer(pitch * 64).expect("staging");
+        // SAFETY: the buffer contains at least `pitch * 64` writable bytes.
+        unsafe { std::ptr::write_bytes(src.cpu as *mut u8, 0x3c, pitch * 64) };
+        let mut stream = crate::metal::Stream::default();
+        stream.upload(src.handle, 0, pitch as u64, (pitch * 64) as u64, mt.handle, 0, 0, [0, 0, 0], [64, 64, 1]);
+        mt.gpu_wrote();
+        let serial = m.submit(&mut stream).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+
+        assert_eq!(map(r, 0, null.cast(), &mut out), S_OK);
+        // SAFETY: the read map covers this texture's `size` bytes.
+        let observed = unsafe { std::slice::from_raw_parts(out, size) }.to_vec();
+        unmap(r, 0, std::ptr::null());
+        crate::texback::force(false);
+        m.release(src.handle);
+        drop(mt);
+        for item in [r, h] {
+            assert_eq!(slot::<Release>(item, 0x10)(item), 0);
+        }
+        let stale = (0..64u32)
+            .flat_map(|y| (0..64u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let t = layout.offset(0, x, y, 0).unwrap() as usize;
+                observed[t..t + 8] != [0x3c; 8]
+            })
+            .count();
+        assert_eq!(stale, 0, "texels the GPU wrote after the CPU are not in title memory");
+    }
+
+    /// A texture the GPU wrote before the title first maps it to read it
+    /// is caught up at that map: its texels are in title memory when `Map`
+    /// returns. A CPU-fed one (no render target or unordered access) keeps
+    /// what the title wrote there.
+    #[cfg(windows)]
+    #[test]
+    fn a_first_read_map_sees_what_the_gpu_wrote_before_it() {
+        let Some(m) = crate::metal::metal() else {
+            eprintln!("SKIPPED a_first_read_map_sees_what_the_gpu_wrote_before_it: no Metal bridge");
+            return;
+        };
+        crate::texback::force(true);
+        let null = std::ptr::null();
+        let iid = &RESOURCE_IIDS[0];
+        let gpu = ResourceDesc { flags: UNORDERED, ..texture(64, 64, 16, 1) };
+        let cpu = texture(64, 64, 16, 1);
+        let h = heap(1 << 20);
+        let place = |offset: u64, desc: &ResourceDesc| {
+            let mut out = null;
+            assert_eq!(create_placed(null, h, offset, desc, 0, null.cast(), iid, &mut out), S_OK);
+            out
+        };
+        let (written, untouched) = (place(0, &gpu), place(1 << 19, &cpu));
+        let (layout, at, size) = title_texture(written).expect("one plane inside its memory");
+        let (_, untouched_at, _) = title_texture(untouched).unwrap();
+        for p in [at, untouched_at] {
+            // SAFETY: the textures' title memory, inside our heap.
+            unsafe { std::ptr::write_bytes(p as *mut u8, 0xcd, size) };
+        }
+        let texel = |x: u32, y: u32| (1u64 << 48 | u64::from(y) << 16 | u64::from(x)).to_le_bytes();
+        let pitch = 64 * 8usize;
+        let src = m.new_buffer((pitch * 64).next_multiple_of(256)).expect("staging buffer");
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let dst = src.cpu + y as usize * pitch + x as usize * 8;
+                // SAFETY: inside `src`, allocated for 64 rows of `pitch`.
+                unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, 8) }.copy_from_slice(&texel(x, y));
+            }
+        }
+        // The GPU writes `written` (marked as a shader's write would mark
+        // it); CPU-fed `untouched` gets the same texels in its Metal copy,
+        // but title memory stays what it holds.
+        let mut stream = crate::metal::Stream::default();
+        for r in [written, untouched] {
+            let mt = crate::metal::texture::texture(r).expect("metal texture");
+            stream.upload(src.handle, 0, pitch as u64, (pitch * 64) as u64, mt.handle, 0, 0, [0, 0, 0], [64, 64, 1]);
+        }
+        crate::metal::texture::note_unordered(&crate::metal::texture::texture(written).unwrap());
+        let serial = m.submit(&mut stream).expect("metal submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "metal wait timed out");
+        let mut out = std::ptr::null_mut();
+        for r in [written, untouched] {
+            assert_eq!(map(r, 0, std::ptr::null(), &mut out), S_OK);
+        }
+        crate::texback::force(false);
+        // SAFETY: the textures' title memory, inside our heap.
+        let memory = |p: usize| unsafe { std::slice::from_raw_parts(p as *const u8, size) }.to_vec();
+        let landed = memory(at);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let t = layout.offset(0, x, y, 0).unwrap() as usize;
+                assert_eq!(landed[t..t + 8], texel(x, y), "({x}, {y})");
+            }
+        }
+        assert!(memory(untouched_at).iter().all(|&b| b == 0xcd), "a CPU-fed texture is not caught up");
+        for r in [written, untouched] {
+            unmap(r, 0, std::ptr::null());
+        }
+        m.release(src.handle);
+        for r in [written, untouched, h] {
             assert_eq!(slot::<Release>(r, 0x10)(r), 0);
         }
     }

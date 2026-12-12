@@ -743,13 +743,20 @@ fn presented_texture(r: This) -> Option<(u64, u32, i32)> {
     Some((d.Width, d.Height, d.Format.0))
 }
 
-/// Logs each plane's dimensions and format when the presentation layout changes.
+/// Logs each plane's dimensions and format whenever the presentation layout
+/// (plane count or any plane's resource shapes) changes, also mid-run (e.g.
+/// a separate UI plane that appears only in gameplay), with whether overlay
+/// compositing (`MACBOX_PRESENT_COMPOSITE`) is on and used for this layout and
+/// how many frames the previous layout was held. At most
+/// [`PLANE_LOG_CAP`] lines, so a layout that alternates every frame cannot
+/// flood the log.
 #[cfg(windows)]
 fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
     use std::sync::Mutex;
     /// A resource's width, height and host format.
     type Shown = (u64, u32, i32);
-    static LAST: Mutex<Option<(u32, Vec<Vec<Shown>>)>> = Mutex::new(None);
+    /// The last layout, the frame it began, and the lines written.
+    static LAST: Mutex<(Option<(u32, Vec<Vec<Shown>>)>, u64, u32)> = Mutex::new((None, 0, 0));
     let sizes: Vec<Vec<Shown>> = found
         .iter()
         .map(|plane| {
@@ -761,19 +768,37 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
         .collect();
     let now = Some((planes, sizes));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *last != now {
+    if last.0 != now {
+        let held = frame.saturating_sub(last.1);
+        last.1 = frame;
+        last.2 = last.2.saturating_add(1);
+        let lines = last.2;
         let (planes, sizes) = now.as_ref().expect("just set");
-        tracing::info!(
-            frame,
-            planes,
-            found = sizes.len(),
-            shown,
-            resources = ?sizes,
-            "presented planes: each plane's resources as (width, height, format); the first resource of plane `shown` is shown"
-        );
-        *last = now;
+        if lines <= PLANE_LOG_CAP {
+            let composite = crate::composite::wanted();
+            tracing::info!(
+                frame,
+                planes,
+                found = sizes.len(),
+                shown,
+                resources = ?sizes,
+                composite,
+                composited = composite && sizes.len() == 2,
+                previous_held_frames = held,
+                change = lines,
+                "presented planes: each plane's resources as (width, height, format); the first resource of plane `shown` is shown"
+            );
+            if lines == PLANE_LOG_CAP {
+                tracing::info!("presented planes: further layout changes are not logged");
+            }
+        }
+        last.0 = now;
     }
 }
+
+/// Most `presented planes` lines per run.
+#[cfg(windows)]
+const PLANE_LOG_CAP: u32 = 64;
 
 /// The plane whose first resource is shown: `MACBOX_PRESENT_PLANE=<n>`
 /// (counted from 0) when that plane was found, else plane 0 on Series S
@@ -926,6 +951,11 @@ extern "system" fn present(
             .and_then(crate::resource::texture_kind)
             .map(|(w, h, _)| (w as u32, h));
         let texture = plane(shown).and_then(crate::metal::texture::texture);
+        if let Some(t) = texture.as_ref()
+            && crate::fg_auto::enabled()
+        {
+            crate::fg_auto::presented(t.handle, t.width, t.height, t.format);
+        }
         let overlay = (found.len() == 2 && crate::composite::wanted())
             .then(|| plane(1 - shown))
             .flatten()

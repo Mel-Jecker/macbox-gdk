@@ -735,6 +735,22 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    let key = if options.fast_fp {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"fast fp");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if options.mesh_exact {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"mesh exact");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.halves_group_skip {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -846,6 +862,8 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         paired_waves: crate::mac_switches::paired_waves(),
         coalesce_read_misses: crate::mac_switches::coalesce_read_misses(),
         halves_coalesce: crate::mac_switches::halves_coalesce(),
+        fast_fp: crate::mac_switches::fast_fp(),
+        mesh_exact: crate::mac_switches::mesh_exact(),
     }
 }
 
@@ -1561,6 +1579,18 @@ mod tests {
             translation_build(off),
             translation_build(gdk_shader::emit::Options { halves_coalesce: false, ..off })
         );
+    }
+
+    #[test]
+    fn the_cache_keys_on_fast_fp_and_mesh_exact() {
+        let off = gdk_shader::emit::Options::default();
+        let fp = gdk_shader::emit::Options { fast_fp: true, ..off };
+        let me = gdk_shader::emit::Options { mesh_exact: true, ..off };
+        let both = gdk_shader::emit::Options { fast_fp: true, mesh_exact: true, ..off };
+        assert_ne!(translation_build(off), translation_build(fp));
+        assert_ne!(translation_build(off), translation_build(me));
+        assert_ne!(translation_build(fp), translation_build(both));
+        assert_ne!(translation_build(me), translation_build(both));
     }
 
     #[test]

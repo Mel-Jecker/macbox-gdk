@@ -69,3 +69,34 @@ V vs_input(float2 position : POSITION)
     v.position = float4(position, 0, 1);
     return v;
 }
+
+// Rectangle expansion parity: a position, a colour and an integer from
+// vertex buffer slot 0, the colour interpolated into the target with the
+// integer added to its alpha (interpolated too, so every corner shows).
+struct Coloured { float4 position : SV_Position; float4 colour : COLOUR; };
+
+Coloured vs_colour(float2 position : POSITION, float4 colour : COLOUR, uint id : ID)
+{
+    Coloured v;
+    v.position = float4(position, 0, 1);
+    v.colour = colour + float4(0, 0, 0, id);
+    return v;
+}
+
+float4 ps_colour(Coloured v) : SV_Target0
+{
+    return v.colour;
+}
+
+// Vertex program invocations: each adds one to a counter, a root UAV
+// (u0 space0), so the counter is the invocations that ran.
+RWByteAddressBuffer invocations : register(u0, space0);
+
+V vs_count(uint id : SV_VertexID)
+{
+    uint old;
+    invocations.InterlockedAdd(0, 1, old);
+    V v;
+    v.position = corner(id);
+    return v;
+}

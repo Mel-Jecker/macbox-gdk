@@ -7,6 +7,9 @@ const COUNT_WORD: usize = 0x100 / 4;
 const OUTPUT_WORD: usize = 0x200 / 4;
 const SEED_WORD: usize = 0x300 / 4;
 const RECORDS: [[u32; 3]; 4] = [[3, 1, 1], [70000, 70000, 1], [2, 2, 1], [5, 1, 1]];
+// One counter per batch, so each batch is checked on its own (also across the
+// command-buffer cuts of `MACBOX_METAL_INDIRECT_COMPUTE_CUT=1`).
+const UNCOUNTED_OUTPUTS: [usize; 2] = [OUTPUT_WORD + 1, OUTPUT_WORD + 2];
 
 #[test]
 fn gpu_written_arguments_drive_indirect_dispatch_in_one_submission() {
@@ -110,7 +113,6 @@ fn gpu_written_single_record_uncounted_indirect_dispatch_in_one_submission() {
     let (producer, consumer) = (pipeline(PRODUCER), pipeline(COUNT));
     let memory = Memory::new(1 << 16);
     let wrapped = m.wrap(memory.at, memory.len).expect("wrapped memory");
-    let output = (wrapped.gpu + 0x200).to_le_bytes();
     let previous_errors = m.errors();
 
     for iter in 0..64u32 {
@@ -120,7 +122,8 @@ fn gpu_written_single_record_uncounted_indirect_dispatch_in_one_submission() {
         memory.words().fill(0);
         memory.words()[SEED_WORD] = 4;
         let mut list = Stream::default();
-        for _ in 0..2 {
+        for output_word in UNCOUNTED_OUTPUTS {
+            let output = (wrapped.gpu + (output_word * 4) as u64).to_le_bytes();
             list.dispatch(
                 producer.handle,
                 producer.threads,
@@ -148,11 +151,13 @@ fn gpu_written_single_record_uncounted_indirect_dispatch_in_one_submission() {
             "GPU did not finish on iter {iter}"
         );
         assert_eq!(m.errors(), previous_errors, "GPU command error on iter {iter}");
-        assert_eq!(
-            memory.words()[OUTPUT_WORD],
-            12,
-            "iter {iter}: expected 3+4+5=12 groups from GPU-written single-record uncounted indirect dispatches"
-        );
+        for output_word in UNCOUNTED_OUTPUTS {
+            assert_eq!(
+                memory.words()[output_word],
+                12,
+                "iter {iter}, output word {output_word}: expected 3+4+5=12 groups from GPU-written single-record uncounted indirect dispatches"
+            );
+        }
     }
     m.release(wrapped.handle);
     m.release(producer.handle);

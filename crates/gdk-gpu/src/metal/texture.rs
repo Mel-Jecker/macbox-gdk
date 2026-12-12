@@ -99,6 +99,9 @@ pub(crate) struct MetalTexture {
     pub(crate) target: bool,
     /// Set if an aliased resource later uses this texture as a GPU target/UAV.
     gpu_written: AtomicBool,
+    /// When the GPU last wrote it, or could have (made as a target, a view
+    /// that writes it), in [`write_order`]; 0: not known to.
+    gpu_order: AtomicU64,
     /// Its `MTLTextureUsage`: render targets and shader writes need theirs.
     pub(crate) usage: u64,
     pub(crate) memory: usize,
@@ -393,9 +396,12 @@ pub(crate) fn under_memory_pressure() -> bool {
 }
 
 /// A render target as `evict_unused` sees it in its pass over the textures.
+#[derive(Clone, Copy)]
 struct TargetSeen {
     /// The frame it was last looked up or bound in.
     last_used: u64,
+    /// Last recorded write, or u64::MAX if only looked up or sampled.
+    written: u64,
     /// Where its title memory starts (0: it has none of its own).
     memory: usize,
     /// Its GPU memory by the budget's estimate.
@@ -411,6 +417,7 @@ impl TargetSeen {
     fn of(t: &MetalTexture, last_used: u64, live_slots: usize) -> Self {
         Self {
             last_used,
+            written: t.written.load(Ordering::Relaxed),
             memory: t.memory,
             est_bytes: t.est_bytes,
             live_slots,
@@ -423,10 +430,9 @@ impl TargetSeen {
 /// index into `seen`:
 ///
 /// 1. Unreferenced (`live_slots == 0`) targets older than `min_age`.
-/// 2. Aliased targets whose console memory `[memory, memory + title_bytes)`
-///    was physically overwritten by a newer target (`newer.last_used >
-///    last_used`) and untouched for `overwrite_age` frames (dead even if a
-///    stale bindless descriptor slot still names them).
+/// 2. Cold aliases overlapped by a later recorded write. For a target still
+///    named by descriptors, require the writer to cover its entire address
+///    range. A newer lookup alone gives no evidence of a write.
 ///
 /// The memory is the target's own in title memory
 /// ([`MetalTexture::title_bytes`]), not the estimate of its GPU memory:
@@ -441,19 +447,20 @@ fn target_candidates(
     // Sort by console memory start for O(N log N) overlap detection.
     let mut by_addr: Vec<(usize, usize, u64)> = seen
         .iter()
-        .filter(|t| t.memory != 0 && t.title_bytes > 0)
+        .filter(|t| t.memory != 0 && t.title_bytes > 0 && t.written != u64::MAX)
         .map(|t| {
             (
                 t.memory,
                 t.memory.saturating_add(t.title_bytes as usize),
-                t.last_used,
+                t.written,
             )
         })
         .collect();
     by_addr.sort_unstable_by_key(|&(s, _, _)| s);
     let mut candidates = Vec::new();
     for (i, t) in seen.iter().enumerate() {
-        let (lu, mem, sz) = (t.last_used, t.memory, t.title_bytes);
+        let lu = if t.written == u64::MAX { t.last_used } else { t.last_used.max(t.written) };
+        let (mem, sz) = (t.memory, t.title_bytes);
         let age = frame.saturating_sub(lu);
         if t.live_slots == 0 && age >= min_age {
             candidates.push(i);
@@ -461,14 +468,15 @@ fn target_candidates(
         }
         if mem != 0 && sz > 0 && age >= overwrite_age {
             let end = mem.saturating_add(sz as usize);
-            // Check if any target starting before `end` overlaps `[mem, end)` with a newer `last_used`.
+            // A later write by this target itself cannot establish aliasing.
             let upper = by_addr.partition_point(|&(s, _, _)| s < end);
             let mut overwritten = false;
-            for &(os, oe, olu) in by_addr[..upper].iter().rev() {
+            for &(os, oe, written) in by_addr[..upper].iter().rev() {
                 if oe <= mem && os.saturating_add(64 << 20) < mem {
                     break;
                 }
-                if os < end && oe > mem && olu > lu {
+                let covers = os <= mem && oe >= end;
+                if oe > mem && written > lu && (t.live_slots == 0 || covers) {
                     overwritten = true;
                     break;
                 }
@@ -562,6 +570,12 @@ pub(crate) fn evict_unused(frame: u64) {
                 wrapped_b.saturating_add(lb).saturating_add(ub).saturating_add(tb) >= fallback_limit
             }
         };
+        if pressure {
+            // Only completed uploads enter these lists. Reducing the return
+            // cap alone leaves idle chunks resident after a streaming burst.
+            trim_free_chunks(&FREE_CHUNKS, standard_staging_cap(ws, tight_staging_pools(), true));
+            trim_free_chunks(&FREE_LARGE, MAX_POOLED_LARGE);
+        }
         if low_mem || pressure {
             let drained: Vec<Arc<MetalTexture>> = {
                 let mut pool = DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -633,14 +647,10 @@ pub(crate) fn evict_unused(frame: u64) {
             }
         }
         // The render targets that are safe to evict ([`target_candidates`]).
-        let target_cands: Vec<(u64, (MemoryKey, u64), usize, u64)> =
-            target_candidates(&target_all, frame, min_target_age, overwrite_age)
-                .into_iter()
-                .map(|i| {
-                    let t = &target_all[i];
-                    (t.last_used, target_keys[i], t.memory, t.est_bytes)
-                })
-                .collect();
+        let target_cands: Vec<_> = target_candidates(&target_all, frame, min_target_age, overwrite_age)
+            .into_iter()
+            .map(|i| (target_keys[i], target_all[i]))
+            .collect();
         (lb, ub, tb, pressure, cands, target_cands)
     };
     let over_hard = live_b + unused_b > hard_high || pressure;
@@ -744,18 +754,18 @@ pub(crate) fn evict_unused(frame: u64) {
     // not been rendered to or sampled for `min_target_age` frames, reclaiming
     // `rt_heaps` memory from menus, loading screens, and dead aliased pools.
     if !target_cands.is_empty() {
-        target_cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
+        target_cands.sort_unstable_by_key(|(_, seen)| seen.last_used);
         let mut rem_target = target_b;
         let target_floor = if target_b > target_high { target_high / 2 } else { 0 };
         let mut evicted = Vec::new();
         let mut by_remove: Vec<(usize, (MemoryKey, u64))> = Vec::new();
-        let mut to_evict: Vec<(usize, (MemoryKey, u64), usize)> = Vec::new();
-        for (_, k, mem, sz) in target_cands {
+        let mut to_evict = Vec::new();
+        for (k, seen) in target_cands {
             if to_evict.len() >= 32 || (!pressure && target_floor > 0 && rem_target <= target_floor) {
                 break;
             }
-            rem_target = rem_target.saturating_sub(sz);
-            to_evict.push(((mem >> 16) & (TEXTURE_SHARDS - 1), k, mem));
+            rem_target = rem_target.saturating_sub(seen.est_bytes);
+            to_evict.push(((seen.memory >> 16) & (TEXTURE_SHARDS - 1), k, seen));
         }
         to_evict.sort_unstable_by_key(|&(s, _, _)| s);
         let mut i = 0;
@@ -767,10 +777,15 @@ pub(crate) fn evict_unused(frame: u64) {
             }
             let mut map = TEXTURES[s].write().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = map.as_mut() {
-                for &(_, k, mem) in &to_evict[i..j] {
+                for &(_, k, seen) in &to_evict[i..j] {
+                    let mem = seen.memory;
+                    // Recheck the snapshot under the shard write lock. In particular,
+                    // a previously unreferenced target may have acquired a live slot.
                     let ok = m.get(&k).is_some_and(|t| {
-                        let age = frame.saturating_sub(t.last_used.load(Ordering::Relaxed));
-                        t.target && (age >= if pressure { 120 } else { 240 })
+                        t.target
+                            && t.last_used.load(Ordering::Relaxed) == seen.last_used
+                            && t.written.load(Ordering::Relaxed) == seen.written
+                            && t.live_slots.load(Ordering::Acquire) == seen.live_slots
                     });
                     if ok && let Some(t) = m.remove(&k) {
                         t.evicted.store(true, Ordering::Release);
@@ -1453,6 +1468,7 @@ impl PreparedUploads {
     /// `Staging` guards that keep staging chunks and wrap pins alive until GPU
     /// completion.
     pub(crate) fn emit_all(self, stream: &mut Stream) -> Vec<Staging> {
+        stream.reserve_uploads(self.cmds.len());
         for c in self.cmds {
             c.emit(stream);
         }
@@ -2852,6 +2868,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         samples,
         target,
         gpu_written: AtomicBool::new(target),
+        gpu_order: AtomicU64::new(if target { write_order() } else { 0 }),
         usage,
         memory,
         layout,
@@ -2910,13 +2927,36 @@ impl MetalTexture {
     fn pinned(&self) -> bool {
         self.target || self.gpu_written.load(Ordering::Relaxed)
     }
+
+    /// Whether the GPU wrote it (a target, or written through a view or a
+    /// copy): its Metal copy, not title memory, holds its contents.
+    pub(crate) fn gpu_written(&self) -> bool {
+        self.pinned()
+    }
+
+    /// When the GPU last wrote it, in [`write_order`] (0: not known to).
+    pub(crate) fn gpu_order(&self) -> u64 {
+        self.gpu_order.load(Ordering::Acquire)
+    }
+
+    fn gpu_writes(&self) {
+        self.gpu_written.store(true, Ordering::Relaxed);
+        self.gpu_order.store(write_order(), Ordering::Release);
+    }
+}
+
+/// The next step in the order of GPU writes to textures and CPU writes to
+/// their memory, which tells which of the two holds the newer contents.
+pub(crate) fn write_order() -> u64 {
+    static ORDER: AtomicU64 = AtomicU64::new(1);
+    ORDER.fetch_add(1, Ordering::AcqRel)
 }
 
 /// Marks `t` as GPU-written when an unordered-access view is created for it.
 pub(crate) fn note_unordered(t: &Arc<MetalTexture>) {
     found_skipped(t, crate::follow_mip::Found::Uav);
     follow_gpu_written(t);
-    t.gpu_written.store(true, Ordering::Relaxed);
+    t.gpu_writes();
     t.touch(crate::frame::current());
 }
 
@@ -2924,7 +2964,7 @@ pub(crate) fn note_unordered(t: &Arc<MetalTexture>) {
 pub(crate) fn note_target(t: &Arc<MetalTexture>) {
     found_skipped(t, crate::follow_mip::Found::Target);
     follow_gpu_written(t);
-    t.gpu_written.store(true, Ordering::Relaxed);
+    t.gpu_writes();
     t.touch(crate::frame::current());
 }
 
@@ -2983,23 +3023,41 @@ fn standard_staging_cap(working_set: u64, tight: bool, pressured: bool) -> usize
     }
 }
 
-/// The free pool chunks of `len` bytes return to, and its size limit.
-fn pool(len: usize) -> Option<(&'static Mutex<Vec<RawChunk>>, usize)> {
-    let tight = tight_staging_pools();
+// Taking a free chunk does not need a device allocation query. Only
+// returning one can grow the cache.
+fn free_chunks(len: usize) -> Option<&'static Mutex<Vec<RawChunk>>> {
+    match len {
+        CHUNK_BYTES => Some(&FREE_CHUNKS),
+        LARGE_CHUNK_BYTES if !tight_staging_pools() => Some(&FREE_LARGE),
+        SMALL_CHUNK_BYTES => Some(&FREE_SMALL),
+        _ => None,
+    }
+}
+
+fn return_cap(len: usize) -> usize {
     let ws = super::working_set();
     match len {
         CHUNK_BYTES => {
+            let tight = tight_staging_pools();
             let pressured = !tight && ws > STAGING_WORKING_SET_THRESHOLD && under_memory_pressure();
-            Some((&FREE_CHUNKS, standard_staging_cap(ws, tight, pressured)))
+            standard_staging_cap(ws, tight, pressured)
         }
-        LARGE_CHUNK_BYTES if !tight => {
-            let big_host = ws >= (24u64 << 30) && !under_memory_pressure();
-            let cap = if big_host { MAX_POOLED_LARGE_BIG } else { MAX_POOLED_LARGE };
-            Some((&FREE_LARGE, cap))
-        }
-        SMALL_CHUNK_BYTES => Some((&FREE_SMALL, MAX_POOLED_SMALL)),
-        _ => None,
+        LARGE_CHUNK_BYTES if ws >= (24u64 << 30) && !under_memory_pressure() => MAX_POOLED_LARGE_BIG,
+        LARGE_CHUNK_BYTES => MAX_POOLED_LARGE,
+        SMALL_CHUNK_BYTES => MAX_POOLED_SMALL,
+        _ => 0,
     }
+}
+
+fn trim_free_chunks<T>(free: &Mutex<Vec<T>>, keep: usize) {
+    let mut pool = free.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() <= keep {
+        return;
+    }
+    let excess = pool.split_off(keep);
+    drop(pool);
+    // Metal releases may block. Do not hold the workers' pool lock.
+    drop(excess);
 }
 
 struct StagingChunk {
@@ -3019,7 +3077,7 @@ impl StagingChunk {
     }
 
     fn sized(size: usize) -> Option<Self> {
-        if let Some((free, _)) = pool(size)
+        if let Some(free) = free_chunks(size)
             && let Some(raw) = free.lock().unwrap_or_else(|e| e.into_inner()).pop()
         {
             return Some(Self { raw: Some(raw) });
@@ -3051,19 +3109,24 @@ impl StagingChunk {
 impl Drop for StagingChunk {
     fn drop(&mut self) {
         let Some(raw) = self.raw.take() else { return };
-        if let Some((free, max)) = pool(raw.len) {
+        if let Some(free) = free_chunks(raw.len) {
+            let max = return_cap(raw.len);
             let mut pool = free.lock().unwrap_or_else(|e| e.into_inner());
             if pool.len() < max {
                 pool.push(raw);
-                return;
             }
         }
+    }
+}
+
+impl Drop for RawChunk {
+    fn drop(&mut self) {
         if let Some(m) = super::metal() {
-            m.release(raw.handle);
+            m.release(self.handle);
         }
-        if raw.virtual_alloc {
+        if self.virtual_alloc {
             // SAFETY: ours, no longer read by the GPU.
-            unsafe { VirtualFree(raw.at.cast(), 0, MEM_RELEASE) };
+            unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) };
         }
     }
 }
@@ -3170,9 +3233,31 @@ impl Staging {
     }
 }
 
+// Retire a burst allocation lazily when this worker has gone 120 frames
+// without using even half of it. Never shrink an active read or a hot buffer.
+#[derive(Default)]
+struct TiledScratch {
+    bytes: Vec<u8>,
+    last_large: u64,
+}
+
+impl TiledScratch {
+    fn prepare(&mut self, len: usize, frame: u64) {
+        let cap = self.bytes.capacity();
+        if cap > LARGE_CHUNK_BYTES && len < cap / 2 && frame.saturating_sub(self.last_large) >= 120 {
+            self.bytes = Vec::new();
+        }
+        if self.bytes.len() < len {
+            self.bytes.resize(len, 0);
+        }
+        if len >= self.bytes.capacity() / 2 {
+            self.last_large = frame;
+        }
+    }
+}
+
 thread_local! {
-    /// Reusable tiled-read scratch buffer to avoid allocating/zeroing per texture.
-    static TILED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static TILED: RefCell<TiledScratch> = const { RefCell::new(TiledScratch { bytes: Vec::new(), last_large: 0 }) };
     /// L1-hot single-page scratch for re-upload dirty page hashing so false-dirty
     /// textures never allocate or grow `TILED`.
     static PAGE_SCRATCH: RefCell<Vec<u8>> = RefCell::new(vec![0u8; crate::watch::PAGE]);
@@ -3580,11 +3665,9 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
 /// write watch does not track.
 fn sampled_sum(at: usize, len: usize) -> u64 {
     TILED.with(|buf| {
-        let mut bytes = buf.borrow_mut();
-        if bytes.len() < len {
-            bytes.resize(len, 0);
-        }
-        let slice = &mut bytes[..len];
+        let mut scratch = buf.borrow_mut();
+        scratch.prepare(len, crate::frame::current());
+        let slice = &mut scratch.bytes[..len];
         if !crate::host::read_into(at as *const u8, slice) {
             return 1;
         }
@@ -3730,6 +3813,7 @@ impl MetalTexture {
                         samples: 1,
                         target: true,
                         gpu_written: AtomicBool::new(true),
+                        gpu_order: AtomicU64::new(write_order()),
                         usage: 1 | 2 | 0x10,
                         memory: 0,
                         layout: None,
@@ -4209,7 +4293,7 @@ impl MetalTexture {
         found_skipped(self, crate::follow_mip::Found::Copy);
         follow_gpu_written(self);
         self.written.store(crate::frame::current(), Ordering::Relaxed);
-        self.gpu_written.store(true, Ordering::Relaxed);
+        self.gpu_writes();
         self.tried.store(true, Ordering::Relaxed);
     }
 
@@ -4487,12 +4571,7 @@ impl MetalTexture {
                 }
             }
         }
-        let mut tiled_vec = TILED.with(|buf| buf.take());
-        let ensure_tiled = |v: &mut Vec<u8>| {
-            if v.len() < len {
-                v.resize(len, 0);
-            }
-        };
+        let mut scratch = TILED.with(|buf| buf.take());
         let fast_verify = VERIFY_FAST.load(Ordering::Relaxed);
         let mut zero_hits = 0u64;
         let mut run_with_phys = |in_direct_res: bool| {
@@ -4713,43 +4792,50 @@ impl MetalTexture {
         // Coalesce needed tiled spans; when inside a direct Metal physical
         // reservation with no unmapped pages in those spans, read/detile
         // directly from title memory with zero `TILED` scratch copy.
-        let mut raw_spans: Vec<(usize, usize)> = Vec::with_capacity(plan.len());
-        for &(sub, ref band) in &plan {
-            let (a, b) = match band {
-                Some((_, tr)) => (tr.start.min(len), tr.end.min(len)),
-                None => span(sub),
-            };
-            if a < b {
-                raw_spans.push((a, b));
+        let direct_without_holes = in_direct_res && st.unmapped.is_empty();
+        let merged_spans = if direct_without_holes {
+            // The whole reservation can be read directly, so no tiled-span
+            // list is used on this path.
+            Vec::new()
+        } else {
+            let mut raw_spans: Vec<(usize, usize)> = Vec::with_capacity(plan.len());
+            for &(sub, ref band) in &plan {
+                let (a, b) = match band {
+                    Some((_, tr)) => (tr.start.min(len), tr.end.min(len)),
+                    None => span(sub),
+                };
+                if a < b {
+                    raw_spans.push((a, b));
+                }
             }
-        }
-        raw_spans.sort_unstable();
-        let mut merged_spans: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
-        for (a, b) in raw_spans {
-            match merged_spans.last_mut() {
-                Some((_, end)) if a <= *end => *end = (*end).max(b),
-                _ => merged_spans.push((a, b)),
+            raw_spans.sort_unstable();
+            let mut merged_spans: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
+            for (a, b) in raw_spans {
+                match merged_spans.last_mut() {
+                    Some((_, end)) if a <= *end => *end = (*end).max(b),
+                    _ => merged_spans.push((a, b)),
+                }
             }
-        }
-        let use_direct = in_direct_res
-            && (st.unmapped.is_empty()
-                || merged_spans.iter().all(|&(a, b)| {
-                    st.unmapped
-                        .range((memory + a) / page..(memory + b).div_ceil(page))
-                        .next()
-                        .is_none()
-                }));
+            merged_spans
+        };
+        let use_direct = direct_without_holes
+            || (in_direct_res && merged_spans.iter().all(|&(a, b)| {
+                st.unmapped
+                    .range((memory + a) / page..(memory + b).div_ceil(page))
+                    .next()
+                    .is_none()
+            }));
         let tiled: &[u8] = if use_direct {
             // SAFETY: `with_metal_physical_read` holds a shared lock over a live
             // committed direct-mapped Metal physical reservation covering `[memory, memory + len)`.
             unsafe { std::slice::from_raw_parts(memory as *const u8, len) }
         } else {
-            ensure_tiled(&mut tiled_vec);
-            let dst = &mut tiled_vec[..len];
+            scratch.prepare(len, crate::frame::current());
+            let dst = &mut scratch.bytes[..len];
             for (a, b) in merged_spans {
                 read_span(dst, memory, a, b, &st.unmapped, in_direct_res);
             }
-            &tiled_vec[..len]
+            &scratch.bytes[..len]
         };
         {
             let element = layout.desc.element_bytes;
@@ -5169,8 +5255,8 @@ impl MetalTexture {
         }
         TILED.with(|buf| {
             let mut slot = buf.borrow_mut();
-            if tiled_vec.capacity() > slot.capacity() {
-                *slot = tiled_vec;
+            if scratch.bytes.capacity() > slot.bytes.capacity() {
+                *slot = scratch;
             }
         });
     }
@@ -5270,6 +5356,31 @@ pub(crate) fn test_done(t: &Arc<MetalTexture>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_trims_idle_chunks_without_waiting_for_new_uploads() {
+        let pool = Mutex::new(vec![1, 2, 3, 4]);
+        trim_free_chunks(&pool, 2);
+        trim_free_chunks(&pool, 3);
+        assert_eq!(*pool.lock().unwrap(), [1, 2]);
+        trim_free_chunks(&pool, 0);
+        assert!(pool.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tiled_scratch_retires_only_after_large_reads_go_cold() {
+        let mut scratch = TiledScratch::default();
+        let size = LARGE_CHUNK_BYTES + 1;
+        scratch.prepare(size, 10);
+        scratch.prepare(256, 129);
+        assert!(scratch.bytes.capacity() >= size);
+        scratch.prepare(size, 130);
+        scratch.prepare(256, 249);
+        assert!(scratch.bytes.capacity() >= size);
+        scratch.prepare(256, 250);
+        assert!(scratch.bytes.capacity() <= LARGE_CHUNK_BYTES);
+        assert_eq!(scratch.bytes.len(), 256);
+    }
 
     #[test]
     fn standard_staging_capacity_uses_strict_working_set_threshold() {
@@ -5446,6 +5557,7 @@ mod tests {
         // A 16-bit depth map: two bytes a texel in title memory, four by the estimate.
         let map = |memory: usize, last_used: u64, live_slots: usize| TargetSeen {
             last_used,
+            written: last_used,
             memory,
             est_bytes: 768 * 768 * 4,
             live_slots,
@@ -5480,6 +5592,17 @@ mod tests {
             [map(a, last_used, 0), newer]
         };
         assert_eq!(candidates(&over(700)), [0]);
+        let mut aliases = over(700);
+        aliases[0].live_slots = 1;
+        assert!(candidates(&aliases).is_empty(), "partial overlap with a live target");
+        aliases[1] = map(a, 990, 0);
+        assert_eq!(candidates(&aliases), [0]);
+        aliases[1].written = u64::MAX;
+        assert!(candidates(&aliases).is_empty(), "new lookup without a write");
+        aliases[1].written = 650;
+        assert!(candidates(&aliases).is_empty(), "old write followed by a new lookup");
+        aliases[0].written = 990;
+        assert!(candidates(&aliases).is_empty(), "a target cannot overwrite itself");
         assert!(candidates(&over(800)).is_empty(), "too recently used");
         // One used before it does not overwrite it.
         let older = TargetSeen {

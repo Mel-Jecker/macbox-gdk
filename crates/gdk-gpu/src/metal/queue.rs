@@ -44,6 +44,20 @@ struct Owed {
     textures: Vec<Arc<super::texture::MetalTexture>>,
 }
 
+impl Owed {
+    // Both worker coalescing and same-serial completion must retain every GPU dependency.
+    fn append(&mut self, other: Self) {
+        self.writes.extend(other.writes);
+        self.signals.extend(other.signals);
+        self.pending_ids.extend(other.pending_ids);
+        self.segments.extend(other.segments);
+        self.pins.extend_from(other.pins);
+        self.staging.extend(other.staging);
+        self.shadows.extend(other.shadows);
+        self.textures.extend(other.textures);
+    }
+}
+
 /// Bottom-of-pipe writes and fence signals already submitted to Metal's single
 /// FIFO command queue but not yet paid to CPU memory / `crate::fence`.
 /// Visible only to `pump`'s GPU-to-GPU dependency checks so dependent work
@@ -530,10 +544,10 @@ fn pump(s: &mut State) -> u32 {
                 };
                 segment.expand_rects();
                 if let Some((w, b)) = resolved {
-                    batch_words.extend_from_slice(&w);
+                    segment.stream.append_for_frame(&w, &mut batch_words, || segment.cadence_frame);
                     keep_bytes.push(b);
                 } else {
-                    batch_words.extend_from_slice(segment.stream.words());
+                    segment.stream.append_for_frame(segment.stream.words(), &mut batch_words, || segment.cadence_frame);
                 }
                 if segment.shadow_dirty_all {
                     crate::descriptor::metal::mark_shadows_dirty_all_except(&segment.shadows_synced_clean);
@@ -642,13 +656,7 @@ fn pump(s: &mut State) -> u32 {
 fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
     match owed.back_mut() {
         Some((s, last)) if *s == serial => {
-            last.writes.extend(o.writes);
-            last.signals.extend(o.signals);
-            last.pending_ids.extend(o.pending_ids);
-            last.segments.extend(o.segments);
-            last.pins.extend_from(o.pins);
-            last.staging.extend(o.staging);
-            last.shadows.extend(o.shadows);
+            last.append(o);
         }
         _ => owed.push_back((serial, o)),
     }
@@ -681,8 +689,12 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     }
     upload_viewed();
     let mut s = state();
+    let mut cadence_frame = None;
     for &list in lists {
-        for segment in crate::list::metal::segments(list) {
+        for mut segment in crate::list::metal::segments(list) {
+            if segment.stream.has_dispatch_cadence() {
+                segment.cadence_frame = *cadence_frame.get_or_insert_with(crate::frame::current);
+            }
             let waits = segment.waits.clone();
             s.held.push(queue as usize, Item::Segment(segment, waits));
         }
@@ -1013,19 +1025,19 @@ fn workers() {
                         q = SUBMIT_CV.wait_timeout(q, wait).unwrap_or_else(|e| e.into_inner()).0;
                     }
                     let mut job = match first {
-                        SubmitJob::Uploads { seq: up_seq, mut stream, staging, textures }
+                        SubmitJob::Uploads { seq: up_seq, stream, staging, textures }
                             if matches!(q.front(), Some(SubmitJob::Batch { words, is_compute: false, .. })
                                 if !words.is_empty() && stream.words().len().saturating_add(words.len()) <= MAX_MERGED_WORDS) =>
                         {
-                            let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed, .. }) = q.pop_front() else {
+                            let Some(SubmitJob::Batch { seq: b_seq, words, mut keep_bytes, mut owed, .. }) = q.pop_front() else {
                                 unreachable!()
                             };
                             // The upload blit closes and signals its own fence;
                             // the following compute or render encoder already waits on it.
-                            let up = stream.sealed();
-                            let mut combined = Vec::with_capacity(up.len() + words.len());
-                            combined.extend_from_slice(up);
-                            combined.extend_from_slice(&words);
+                            let (combined, bytes) = stream.into_prefixed_batch(words);
+                            if !bytes.is_empty() {
+                                keep_bytes.push(bytes);
+                            }
                             owed.staging.extend(staging);
                             owed.textures.extend(textures);
                             SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed, is_compute: false }
@@ -1057,13 +1069,7 @@ fn workers() {
                                     words.push(JOIN_BARRIER);
                                     words.extend_from_slice(&next_words);
                                     keep_bytes.extend(next_keep);
-                                    owed.writes.extend(next_owed.writes);
-                                    owed.signals.extend(next_owed.signals);
-                                    owed.pending_ids.extend(next_owed.pending_ids);
-                                    owed.segments.extend(next_owed.segments);
-                                    owed.pins.extend_from(next_owed.pins);
-                                    owed.staging.extend(next_owed.staging);
-                                    owed.textures.extend(next_owed.textures);
+                                    owed.append(next_owed);
                                 }
                                 // Uploads run on the graphics queue, not an independent
                                 // compute queue. Appending a blit keeps its ordering fence.
@@ -1287,6 +1293,18 @@ mod tests {
 
         // Following non-empty segment without a barrier emits none.
         assert!(!step_barrier(any_commands, &mut pending, false, true));
+    }
+
+    #[test]
+    fn merged_batches_retain_shadow_views_until_completion() {
+        let view = crate::descriptor::metal::test_live_shadow(0x10000, 0);
+        crate::descriptor::metal::test_remove_live_shadow(&view);
+        let weak = Arc::downgrade(&view);
+        let mut batch = Owed::default();
+        batch.append(Owed { shadows: vec![view], ..Default::default() });
+        assert!(weak.upgrade().is_some());
+        drop(batch);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

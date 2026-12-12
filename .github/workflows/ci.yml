@@ -47,6 +47,8 @@ jobs:
       - uses: actions/checkout@v5
       - name: Cache cleanup gate
         run: sh tools/macos/tests/prune-cache.sh
+      - name: Automatic preset selection
+        run: sh tools/macos/tests/preset-selection.sh
       - uses: Swatinem/rust-cache@v2
       - name: Profile error reporting
         run: sh tools/macos/tests/profile-harness-errors.sh

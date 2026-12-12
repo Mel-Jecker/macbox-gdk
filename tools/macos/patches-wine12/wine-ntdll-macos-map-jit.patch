@@ -1,0 +1,147 @@
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -134,7 +134,10 @@
+ #define VPROT_SYSTEM           0x0200  /* system view (underlying mmap not under our control) */
+ #define VPROT_PLACEHOLDER      0x0400
+ #define VPROT_FREE_PLACEHOLDER 0x0800
++#define VPROT_UNIX_JIT         0x1000  /* view backed by MAP_JIT per-thread W^X memory */
+ 
++#define MEM_EXTENDED_PARAMETER_WINE_UNIX_JIT 0x80000000
++
+ /* Conversion from VPROT_* to Win32 flags */
+ static const BYTE VIRTUAL_Win32Flags[16] =
+ {
+@@ -1838,6 +1841,29 @@
+ {
+     unsigned int vprot;
+     NTSTATUS status;
++
++#if defined(__APPLE__) && defined(MAP_JIT)
++    if (view->protect & VPROT_UNIX_JIT)
++    {
++        if ((status = get_vprot_flags( protect, &vprot, FALSE ))) return status;
++        if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
++        if (protect == PAGE_NOACCESS)
++        {
++            char *host_addr = ROUND_ADDR( base, host_page_mask );
++            size_t host_size = ROUND_SIZE( base, size, host_page_mask );
++            if (anon_mmap_fixed( host_addr, host_size, PROT_NONE, 0 ) == MAP_FAILED)
++                return STATUS_ACCESS_DENIED;
++            set_page_vprot( base, size, vprot | VPROT_COMMITTED );
++            return STATUS_SUCCESS;
++        }
++        if (protect == PAGE_EXECUTE_READWRITE)
++        {
++            set_page_vprot( base, size, vprot | VPROT_COMMITTED );
++            return STATUS_SUCCESS;
++        }
++        return STATUS_ACCESS_DENIED;
++    }
++#endif
+ 
+     if ((status = get_vprot_flags( protect, &vprot, view->protect & SEC_IMAGE ))) return status;
+     if (is_view_valloc( view ))
+@@ -1920,6 +1946,29 @@
+     if (ptr == MAP_FAILED)
+     {
+         ERR( "anon mmap error %s, size %p, unix_prot %#x\n", strerror(errno), (void *)size, unix_prot );
++        return ptr;
++    }
++    if ((ULONG_PTR)ptr & align_mask)
++    {
++        size_t extra = align_mask + 1 - ((ULONG_PTR)ptr & align_mask);
++        munmap( ptr, extra );
++        ptr = (char *)ptr + extra;
++        total_size -= extra;
++    }
++    if (total_size > size) munmap( (char *)ptr + size, total_size - size );
++    return ptr;
++}
++
++#if defined(__APPLE__) && defined(MAP_JIT)
++static void *map_jit_area( size_t size, size_t align_mask )
++{
++    size_t total_size = size + align_mask + 1;
++    void *ptr = mmap( NULL, total_size, PROT_READ | PROT_WRITE | PROT_EXEC,
++                      MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0 );
++
++    if (ptr == MAP_FAILED)
++    {
++        ERR( "MAP_JIT mmap error %s, size %p\n", strerror(errno), (void *)size );
+         return ptr;
+     }
+     if ((ULONG_PTR)ptr & align_mask)
+@@ -1933,6 +1982,18 @@
+     return ptr;
+ }
+ 
++static inline BOOL is_unix_jit_page( const void *addr )
++{
++    struct file_view *view = find_view( addr, 1 );
++    return view && (view->protect & VPROT_UNIX_JIT);
++}
++#else
++static inline BOOL is_unix_jit_page( const void *addr )
++{
++    return FALSE;
++}
++#endif
++
+ 
+ /***********************************************************************
+  *           map_reserved_area
+@@ -4621,7 +4682,7 @@
+                 mprotect_range( page, host_page_size, 0, 0 );
+             }
+         }
+-        else if (is_write_exec_fault( page, vprot ))
++        else if (is_write_exec_fault( page, vprot ) && !is_unix_jit_page( page ))
+         {
+             mprotect_range( page, host_page_size, 0, VPROT_EXEC );
+             ret = STATUS_SUCCESS;
+@@ -4635,7 +4696,7 @@
+     }
+     else if (err == EXCEPTION_EXECUTE_FAULT)
+     {
+-        if (is_write_exec_fault( page, vprot ))
++        if (is_write_exec_fault( page, vprot ) && !is_unix_jit_page( page ))
+         {
+             mprotect_range( page, host_page_size, 0, VPROT_WRITE | VPROT_WRITECOPY );
+             ret = STATUS_SUCCESS;
+@@ -5106,13 +5167,34 @@
+ 
+             if (vprot & VPROT_WRITECOPY) status = STATUS_INVALID_PAGE_PROTECTION;
+             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
++#if defined(__APPLE__) && defined(MAP_JIT)
++            else if ((attributes & MEM_EXTENDED_PARAMETER_WINE_UNIX_JIT) && !base &&
++                     (type & MEM_COMMIT) && protect == PAGE_EXECUTE_READWRITE)
++            {
++                size_t host_size = ROUND_SIZE( 0, size, host_page_mask );
++                size_t align_mask = align ? align - 1 : granularity_mask;
++                void *ptr = map_jit_area( host_size, align_mask );
++                if (ptr == MAP_FAILED) status = (errno == ENOMEM) ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
++                else if (is_beyond_limit( ptr, host_size, min( user_space_limit, host_addr_space_limit )))
++                {
++                    munmap( ptr, host_size );
++                    status = STATUS_NO_MEMORY;
++                }
++                else
++                {
++                    status = create_view( &view, ptr, size, vprot | VPROT_UNIX_JIT );
++                    if (status != STATUS_SUCCESS) munmap( ptr, host_size );
++                }
++            }
++#endif
+             else status = map_view( &view, base, size, type, vprot, limit_low, limit_high,
+                                     align ? align - 1 : granularity_mask );
+ 
+             if (status == STATUS_SUCCESS)
+             {
+                 base = view->base;
+-                if (vprot & VPROT_EXEC || needs_force_exec( base )) mprotect_range( base, size, 0, 0 );
++                if (!(view->protect & VPROT_UNIX_JIT) && (vprot & VPROT_EXEC || needs_force_exec( base )))
++                    mprotect_range( base, size, 0, 0 );
+             }
+         }
+     }

@@ -807,6 +807,16 @@ impl Lower<'_> {
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
+        if self.x.mac.mesh_exact && !self.paired {
+            let export_blocks: std::collections::HashSet<usize> =
+                self.exports.keys().map(|&(b, _)| b).collect();
+            if let Ok(plan) =
+                crate::emit::meshexact::plan(self.x.p, &export_blocks, super::GS_ALLOC_REQ)
+            {
+                self.mesh_plan = Some((plan, mesh));
+                return Ok(());
+            }
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -817,6 +827,44 @@ impl Lower<'_> {
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
         let flat = self.mesh_thread();
         let guard = (threads > mesh.max_primitives).then(|| self.s.m.cmp(e, pred::IULT, flat, p));
+        let at = self.begin_guarded(guard);
+        let z = self.s.m.i32(0);
+        self.s.op(
+            self.cur,
+            "emitIndices",
+            Attr::NoUnwind,
+            void,
+            169,
+            &[flat, z, z, z],
+        );
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
+    /// Emits deferred exact `setMeshOutputCounts(min(v, max_v), min(p, max_p))`
+    /// and zero-area default indices when finishing the dominating count block.
+    pub(super) fn maybe_emit_mesh_counts(&mut self, b: usize) -> Result<(), Why> {
+        let Some((plan, mesh)) = self.mesh_plan else {
+            return Ok(());
+        };
+        if plan.block != b {
+            return Ok(());
+        }
+        self.mesh_plan = None;
+        let v_raw = self.i32_of(plan.vertices)?;
+        let p_raw = self.i32_of(plan.primitives)?;
+        let c = self.cur;
+        let void = self.s.t.void;
+        let max_v = self.s.m.i32(mesh.max_vertices);
+        let max_p = self.s.m.i32(mesh.max_primitives);
+        let v_ok = self.s.m.cmp(c, pred::IULE, v_raw, max_v);
+        let p_ok = self.s.m.cmp(c, pred::IULE, p_raw, max_p);
+        let v = self.s.m.select(c, v_ok, v_raw, max_v);
+        let p = self.s.m.select(c, p_ok, p_raw, max_p);
+        self.s
+            .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        let flat = self.mesh_thread();
+        let guard = Some(self.s.m.cmp(self.cur, pred::IULT, flat, p));
         let at = self.begin_guarded(guard);
         let z = self.s.m.i32(0);
         self.s.op(

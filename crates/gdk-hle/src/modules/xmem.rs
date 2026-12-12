@@ -591,6 +591,40 @@ struct Physical {
     map_stats: Option<map_stats::MapStats>,
 }
 
+/// Highest Metal serial that must finish before any of `keys` can be reused.
+/// The marker is deliberately only observed here; callers that have to wait
+/// outside `PHYSICAL` must keep it visible until the wait has completed so a
+/// concurrent mapper cannot consume the same protection window.
+fn unmapped_wait_serial(physical: &Physical, keys: &[(usize, usize)]) -> u64 {
+    keys.iter()
+        .filter_map(|key| physical.unmapped_until.get(key).copied())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Retires markers covered by a completed wait. A newer serial is left for a
+/// later pass, because another unmap may have happened while the caller was
+/// waiting.
+fn clear_unmapped_waits(physical: &mut Physical, keys: &[(usize, usize)], waited: u64) {
+    for key in keys {
+        if physical
+            .unmapped_until
+            .get(key)
+            .is_some_and(|&serial| serial <= waited)
+        {
+            physical.unmapped_until.remove(key);
+        }
+    }
+}
+
+fn wait_for_unmapped(serial: u64) {
+    #[cfg(test)]
+    if tests::intercept_wait(serial) {
+        return;
+    }
+    gdk_gpu::metal_wait_serial(serial);
+}
+
 /// The first page number given out; 0 stays unused.
 const FIRST_PAGE: usize = 0x10_0000;
 /// Numbers from here on do not survive the title's 21-bit `number >> 4`
@@ -1011,8 +1045,8 @@ impl Drop for View {
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
-    let mut wait_serial = 0u64;
-    let runs = {
+    let mut waited_serial = 0u64;
+    loop {
         let mut physical = physical();
         let mut runs: Vec<(Slice, usize)> = Vec::new();
         for page in pages {
@@ -1027,21 +1061,25 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
                 _ => runs.push((slice, 1)),
             }
         }
+        let keys: Vec<(usize, usize)> = if physical.unmapped_until.is_empty() {
+            Vec::new()
+        } else {
+            runs.iter()
+                .flat_map(|(slice, n)| (0..*n).map(|k| slice.key(k)))
+                .collect()
+        };
         // An unknown page returns None above. Do not consume any waits until
         // every page has been validated, or that error would lose a wait.
-        for (slice, n) in &runs {
-            for k in 0..*n {
-                if let Some(s) = physical.unmapped_until.remove(&slice.key(k)) {
-                    wait_serial = wait_serial.max(s);
-                }
-            }
+        let wait_serial = unmapped_wait_serial(&physical, &keys);
+        if wait_serial > waited_serial {
+            drop(physical);
+            wait_for_unmapped(wait_serial);
+            waited_serial = wait_serial;
+            continue;
         }
-        runs
-    };
-    if wait_serial != 0 {
-        gdk_gpu::metal_wait_serial(wait_serial);
+        clear_unmapped_waits(&mut physical, &keys, waited_serial);
+        return Some(runs);
     }
-    Some(runs)
 }
 
 /// Copies `data` into physical pages, from `offset` bytes into the first,
@@ -1123,37 +1161,44 @@ pub extern "system" fn XMemMapPhysicalPages(
     let base = address as usize;
     // mac: stage 2's counts (`MACBOX_ALIAS_PHYSICAL` set), else nothing.
     let counting = gdk_gpu::physical_counts();
+    let mut waited_serial = 0u64;
     let mut physical = loop {
         let mut physical = physical();
         if !pages.is_null() {
             // SAFETY: the title passes `n` page numbers.
             let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+            let keys: Vec<(usize, usize)> = if physical.unmapped_until.is_empty() {
+                Vec::new()
+            } else {
+                pages
+                    .iter()
+                    .filter_map(|page| physical.pages.get(page).map(|slice| slice.key(0)))
+                    .collect()
+            };
             if pages.iter().zip((base..).step_by(PAGE)).all(|(page, at)| {
                 physical
                     .pages
                     .get(page)
                     .is_some_and(|slice| shows(&physical, at, slice))
             }) {
+                clear_unmapped_waits(&mut physical, &keys, waited_serial);
                 if counting {
                     gdk_gpu::physical_pages_changed([0, 0, 0, n]);
                 }
                 return address;
             }
             // Wait outside the `PHYSICAL` lock if any target slice was recently
-            // unmapped from an in-flight Metal submission.
-            let mut wait_serial = 0u64;
-            for page in pages {
-                if let Some(key) = physical.pages.get(page).map(|slice| slice.key(0))
-                    && let Some(s) = physical.unmapped_until.remove(&key)
-                {
-                    wait_serial = wait_serial.max(s);
-                }
-            }
-            if wait_serial != 0 {
+            // unmapped from an in-flight Metal submission. Keep the marker in
+            // place while waiting: another mapper must observe the same serial
+            // instead of racing the first remap.
+            let wait_serial = unmapped_wait_serial(&physical, &keys);
+            if wait_serial > waited_serial {
                 drop(physical);
-                gdk_gpu::metal_wait_serial(wait_serial);
+                wait_for_unmapped(wait_serial);
+                waited_serial = wait_serial;
                 continue;
             }
+            clear_unmapped_waits(&mut physical, &keys, waited_serial);
         }
         break physical;
     };
@@ -1287,34 +1332,39 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     // mac: stage 2's counts (`MACBOX_ALIAS_PHYSICAL` set), else nothing.
     let counting = gdk_gpu::physical_counts();
+    let mut waited_serial = 0u64;
     let mut physical = loop {
         let mut physical = physical();
+        let keys: Vec<(usize, usize)> = if from != 0 && !physical.unmapped_until.is_empty() {
+            (0..len)
+                .step_by(PAGE)
+                .filter_map(|k| key_at(&physical, from + k))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if from != 0
             && (0..len).step_by(PAGE).all(|k| {
                 slice_at(&physical, from + k).is_some_and(|slice| shows(&physical, to + k, &slice))
             })
         {
+            clear_unmapped_waits(&mut physical, &keys, waited_serial);
             if counting {
                 gdk_gpu::physical_pages_changed([0, 0, 0, len.div_ceil(PAGE)]);
             }
             return true;
         }
         if from != 0 {
-            // Wait outside the `PHYSICAL` lock if any source slice was recently
-            // unmapped from an in-flight Metal submission.
-            let mut wait_serial = 0u64;
-            for k in (0..len).step_by(PAGE) {
-                if let Some(key) = key_at(&physical, from + k)
-                    && let Some(s) = physical.unmapped_until.remove(&key)
-                {
-                    wait_serial = wait_serial.max(s);
-                }
-            }
-            if wait_serial != 0 {
+            // Keep the marker visible while waiting so another alias operation
+            // cannot consume it and remap the same Metal slice too early.
+            let wait_serial = unmapped_wait_serial(&physical, &keys);
+            if wait_serial > waited_serial {
                 drop(physical);
-                gdk_gpu::metal_wait_serial(wait_serial);
+                wait_for_unmapped(wait_serial);
+                waited_serial = wait_serial;
                 continue;
             }
+            clear_unmapped_waits(&mut physical, &keys, waited_serial);
         }
         break physical;
     };
@@ -2095,6 +2145,92 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type WaitHook = Box<dyn Fn(u64)>;
+    thread_local! {
+        static WAIT_HOOK: std::cell::RefCell<Option<WaitHook>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn intercept_wait(serial: u64) -> bool {
+        WAIT_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook(serial);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    #[test]
+    fn an_unmapped_wait_marker_stays_visible_until_the_wait_finishes() {
+        let key = (17usize, 3usize);
+        let mut physical = Physical::default();
+        physical.unmapped_until.insert(key, 41);
+        let keys = [key];
+
+        // A second mapper observing the same state must still get the same
+        // serial; merely looking it up cannot consume the protection window.
+        assert_eq!(unmapped_wait_serial(&physical, &keys), 41);
+        assert_eq!(unmapped_wait_serial(&physical, &keys), 41);
+        clear_unmapped_waits(&mut physical, &keys, 40);
+        assert_eq!(unmapped_wait_serial(&physical, &keys), 41);
+        clear_unmapped_waits(&mut physical, &keys, 41);
+        assert_eq!(unmapped_wait_serial(&physical, &keys), 0);
+    }
+
+    #[test]
+    fn concurrent_physical_reads_share_the_same_wait_marker() {
+        use std::sync::{Arc, Condvar, mpsc};
+        use std::time::Duration;
+
+        let pages = allocate(1);
+        let key = {
+            let mut physical = physical();
+            let key = physical.pages.get(&pages[0]).expect("allocated page").key(0);
+            physical.unmapped_until.insert(key, 123);
+            key
+        };
+        let gate = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
+        let (tx, rx) = mpsc::channel();
+        let start = |name: &'static str| {
+            let page = pages[0];
+            let gate = Arc::clone(&gate);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let notify = tx.clone();
+                WAIT_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |_| {
+                        notify.send((name, "wait")).expect("wait notification");
+                        let (lock, cv) = &*gate;
+                        let mut open = lock.lock().expect("gate lock");
+                        while !*open {
+                            open = cv.wait(open).expect("gate wait");
+                        }
+                    }));
+                });
+                let result = runs(&[page], 0, PAGE).is_some();
+                tx.send((name, "done")).expect("done notification");
+                result
+            })
+        };
+        let first = start("first");
+        let first_event = rx.recv_timeout(Duration::from_secs(5));
+        let second = start("second");
+        let second_event = rx.recv_timeout(Duration::from_secs(5));
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().expect("gate lock") = true;
+            cv.notify_all();
+        }
+        let first_ok = first.join().expect("first thread");
+        let second_ok = second.join().expect("second thread");
+        physical().unmapped_until.remove(&key);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+        assert!(first_ok && second_ok);
+        assert_eq!(first_event.unwrap(), ("first", "wait"));
+        assert_eq!(second_event.unwrap(), ("second", "wait"));
+    }
 
     #[test]
     fn page_numbers_freed_are_given_again_past_the_title_s_21_bits() {

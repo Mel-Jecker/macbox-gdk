@@ -83,6 +83,16 @@ pub(crate) struct Heap {
     /// copies descriptors into it itself, as bytes (`sync_heaps`).
     #[cfg(windows)]
     written: Option<crate::watch::Tracked>,
+    /// Per-heap frame-end guard deferral state (`MACBOX_HEAP_DEFER_GUARD`).
+    #[cfg(windows)]
+    defer_sync: std::sync::Mutex<DeferState>,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct DeferState {
+    last_guarded_frame: Option<u64>,
+    deferred_submits: u32,
 }
 
 #[cfg(windows)]
@@ -453,6 +463,246 @@ pub(crate) fn exclusive_sync() -> ExclusiveSync {
     ExclusiveSync(guard)
 }
 
+#[cfg(any(windows, test))]
+const DEFAULT_DEFER_MAX_SUBMITS: u32 = 64;
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeferConfig {
+    pub(crate) enabled: bool,
+    pub(crate) max_submits: u32,
+}
+
+#[cfg(any(windows, test))]
+fn parse_defer_guard(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+#[cfg(any(windows, test))]
+fn parse_defer_max_submits(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_DEFER_MAX_SUBMITS)
+}
+
+#[cfg(windows)]
+fn heap_defer_config() -> DeferConfig {
+    static CONFIG: std::sync::OnceLock<DeferConfig> = std::sync::OnceLock::new();
+    *CONFIG.get_or_init(|| {
+        let enabled = parse_defer_guard(std::env::var("MACBOX_HEAP_DEFER_GUARD").ok().as_deref());
+        let max_submits = parse_defer_max_submits(
+            std::env::var("MACBOX_HEAP_DEFER_MAX_SUBMITS").ok().as_deref(),
+        );
+        if enabled {
+            tracing::info!(
+                max_submits,
+                "MACBOX_HEAP_DEFER_GUARD=1: deferring descriptor-heap re-guarding until frame rollover"
+            );
+        }
+        DeferConfig { enabled, max_submits }
+    })
+}
+
+#[cfg(windows)]
+fn sync_metal_runs(
+    heap: &Heap,
+    twin: &metal::MetalHeap,
+    runs: Vec<(usize, usize)>,
+    start: u64,
+    step: u64,
+    timed: bool,
+) {
+    let heap_bytes = u64::from(heap.desc.count).saturating_mul(step) as usize;
+    crate::watch::with_metal_physical_read(start as usize, heap_bytes, |in_direct_res| {
+        let t_vq = timed.then(std::time::Instant::now);
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        let mut reg_end = 0u64;
+        let mut reg_ok = false;
+        let mut slots_n = 0u64;
+        let mut push_range = |first: u64, last: u64| {
+            if first < last {
+                slots_n += last - first;
+                let mut c = first as u32;
+                let end_u = last as u32;
+                while c < end_u {
+                    let next = (c + 512).min(end_u);
+                    ranges.push((c, next));
+                    c = next;
+                }
+            }
+        };
+        for (from, to) in runs {
+            let (from, to) = (from as u64, to as u64);
+            if in_direct_res {
+                let first = (from.max(start) - start) / step;
+                let last = (to.saturating_sub(start))
+                    .div_ceil(step)
+                    .min(u64::from(heap.desc.count));
+                push_range(first, last);
+                continue;
+            }
+            let mut at = from;
+            while at < to {
+                if at >= reg_end {
+                    if let Some(wend) = crate::metal::memory::wrapped_run_end(at as usize) {
+                        reg_end = wend as u64;
+                        reg_ok = true;
+                    } else {
+                        let (rend, ok) = crate::host::source_region(at as usize);
+                        reg_end = rend as u64;
+                        reg_ok = ok;
+                    }
+                }
+                let seg_end = reg_end.min(to);
+                if reg_ok {
+                    let first = (at.max(start) - start) / step;
+                    let last = (seg_end.saturating_sub(start))
+                        .div_ceil(step)
+                        .min(u64::from(heap.desc.count));
+                    push_range(first, last);
+                }
+                at = seg_end.max(at + 1);
+            }
+        }
+        if let Some(t0) = t_vq {
+            METAL_SYNC_VQ_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let t_rng = timed.then(std::time::Instant::now);
+        if !ranges.is_empty() {
+            twin.sync_ranges_parallel(&ranges, slots_n, start, step);
+        }
+        if let Some(t0) = t_rng {
+            METAL_SYNC_RANGES_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    });
+}
+
+#[cfg(windows)]
+fn sync_metal_written(
+    heap: &Heap,
+    twin: &metal::MetalHeap,
+    written: &crate::watch::Tracked,
+    step: u64,
+    timed: bool,
+    defer: DeferConfig,
+    cur_frame: u64,
+) {
+    let start = heap.start;
+    if !defer.enabled {
+        if !written.clean() {
+            if timed {
+                METAL_SYNC_DIRTY.fetch_add(1, Ordering::Relaxed);
+            }
+            let t_take = timed.then(std::time::Instant::now);
+            let runs = written.take(start as usize, usize::MAX);
+            if let Some(t0) = t_take {
+                METAL_SYNC_TAKE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            sync_metal_runs(heap, twin, runs, start, step, timed);
+        }
+        return;
+    }
+
+    let mut state = heap.defer_sync.lock().unwrap_or_else(|e| e.into_inner());
+    if written.clean() {
+        if state.last_guarded_frame.is_some() && state.last_guarded_frame != Some(cur_frame) {
+            state.last_guarded_frame = Some(cur_frame);
+            state.deferred_submits = 0;
+        }
+        return;
+    }
+
+    if timed {
+        METAL_SYNC_DIRTY.fetch_add(1, Ordering::Relaxed);
+    }
+    let use_deferred =
+        state.last_guarded_frame == Some(cur_frame) && state.deferred_submits < defer.max_submits;
+    let t_take = timed.then(std::time::Instant::now);
+    let runs = if use_deferred {
+        written.take_deferred(start as usize, usize::MAX)
+    } else {
+        written.take(start as usize, usize::MAX)
+    };
+    if let Some(t0) = t_take {
+        METAL_SYNC_TAKE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    sync_metal_runs(heap, twin, runs, start, step, timed);
+    if use_deferred {
+        state.deferred_submits = state.deferred_submits.saturating_add(1);
+    } else {
+        state.last_guarded_frame = Some(cur_frame);
+        state.deferred_submits = 0;
+    }
+}
+
+#[cfg(all(windows, test))]
+pub(crate) struct TestPlacedMetalHeap {
+    this: This,
+}
+
+// SAFETY: `TestPlacedMetalHeap` points to a thread-safe `Heap` object whose
+// synchronization is guarded by internal mutexes (`defer_sync`, `pending`).
+#[cfg(all(windows, test))]
+unsafe impl Send for TestPlacedMetalHeap {}
+// SAFETY: as above.
+#[cfg(all(windows, test))]
+unsafe impl Sync for TestPlacedMetalHeap {}
+
+#[cfg(all(windows, test))]
+impl TestPlacedMetalHeap {
+    pub(crate) fn new(at: *mut u8, count: u32) -> Option<Self> {
+        let mut this = std::ptr::null();
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: at as u64,
+            size: u64::from(count) * 32,
+        };
+        assert_eq!(tests::create(desc, placement, &mut this), crate::object::S_OK);
+        let placed = Self { this };
+        let h = heap(placed.this);
+        h.metal()?;
+        h.written.as_ref()?;
+        Some(placed)
+    }
+
+    pub(crate) fn sync(&self, defer: DeferConfig, cur_frame: u64) {
+        let h = heap(self.this);
+        let twin = h.metal_made().expect("MetalHeap twin initialized");
+        let written = h.written.as_ref().expect("written tracker initialized");
+        sync_metal_written(h, twin, written, 32, false, defer, cur_frame);
+    }
+
+    pub(crate) fn inspect(&self, index: u32) -> (u64, u64, u64, u32) {
+        heap(self.this)
+            .metal_made()
+            .expect("MetalHeap twin initialized")
+            .inspect_slot_entry(index)
+    }
+
+    pub(crate) fn take_deferred(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        heap(self.this)
+            .written
+            .as_ref()
+            .expect("written tracker initialized")
+            .take_deferred(from, to)
+    }
+}
+
+#[cfg(all(windows, test))]
+impl Drop for TestPlacedMetalHeap {
+    fn drop(&mut self) {
+        if !self.this.is_null() {
+            release(self.this);
+        }
+    }
+}
+
 #[cfg(windows)]
 fn sync(ran: Option<&dyn Fn() -> bool>) {
     #[cfg(test)]
@@ -508,78 +758,16 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                     }
                 }
                 let need_written = told != reports::Told::Use;
-                if need_written && let Some(written) = &heap.written && !written.clean() {
-                    if timed {
-                        METAL_SYNC_DIRTY.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let t_take = timed.then(std::time::Instant::now);
-                    let runs = written.take(start as usize, usize::MAX);
-                    if let Some(t0) = t_take {
-                        METAL_SYNC_TAKE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    }
-                    let heap_bytes = u64::from(heap.desc.count).saturating_mul(step) as usize;
-                    crate::watch::with_metal_physical_read(start as usize, heap_bytes, |in_direct_res| {
-                        let t_vq = timed.then(std::time::Instant::now);
-                        let mut ranges: Vec<(u32, u32)> = Vec::new();
-                        let mut reg_end = 0u64;
-                        let mut reg_ok = false;
-                        let mut slots_n = 0u64;
-                        let mut push_range = |first: u64, last: u64| {
-                            if first < last {
-                                slots_n += last - first;
-                                let mut c = first as u32;
-                                let end_u = last as u32;
-                                while c < end_u {
-                                    let next = (c + 512).min(end_u);
-                                    ranges.push((c, next));
-                                    c = next;
-                                }
-                            }
-                        };
-                        for (from, to) in runs {
-                            let (from, to) = (from as u64, to as u64);
-                            if in_direct_res {
-                                let first = (from.max(start) - start) / step;
-                                let last = (to.saturating_sub(start))
-                                    .div_ceil(step)
-                                    .min(u64::from(heap.desc.count));
-                                push_range(first, last);
-                                continue;
-                            }
-                            let mut at = from;
-                            while at < to {
-                                if at >= reg_end {
-                                    if let Some(wend) = crate::metal::memory::wrapped_run_end(at as usize) {
-                                        reg_end = wend as u64;
-                                        reg_ok = true;
-                                    } else {
-                                        let (rend, ok) = crate::host::source_region(at as usize);
-                                        reg_end = rend as u64;
-                                        reg_ok = ok;
-                                    }
-                                }
-                                let seg_end = reg_end.min(to);
-                                if reg_ok {
-                                    let first = (at.max(start) - start) / step;
-                                    let last = (seg_end.saturating_sub(start))
-                                        .div_ceil(step)
-                                        .min(u64::from(heap.desc.count));
-                                    push_range(first, last);
-                                }
-                                at = seg_end.max(at + 1);
-                            }
-                        }
-                        if let Some(t0) = t_vq {
-                            METAL_SYNC_VQ_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        }
-                        let t_rng = timed.then(std::time::Instant::now);
-                        if !ranges.is_empty() {
-                            twin.sync_ranges_parallel(&ranges, slots_n, start, step);
-                        }
-                        if let Some(t0) = t_rng {
-                            METAL_SYNC_RANGES_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        }
-                    });
+                if need_written && let Some(written) = &heap.written {
+                    sync_metal_written(
+                        heap,
+                        twin,
+                        written,
+                        step,
+                        timed,
+                        heap_defer_config(),
+                        crate::queue::presented(),
+                    );
                 }
                 let t_fg = timed.then(std::time::Instant::now);
                 twin.sync_forgotten(start, step);
@@ -1875,6 +2063,8 @@ pub(crate) extern "system" fn create_heap(
             && !(crate::metal::on() && desc.kind == VIEWS_KIND && reports::mode() == reports::Mode::Use))
             .then(|| crate::watch::track_heap(start as usize, size as usize, true))
             .flatten(),
+        #[cfg(windows)]
+        defer_sync: std::sync::Mutex::new(DeferState::default()),
     });
     #[cfg(windows)]
     if placed && visible && crate::nmt_pages::heaps() {
@@ -1993,7 +2183,7 @@ pub(crate) mod tests {
     #[repr(C)]
     struct Extended(HeapDesc, Placement);
 
-    fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
+    pub(super) fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
     }
@@ -2428,5 +2618,24 @@ pub(crate) mod tests {
             release(h);
             assert!(queued, "the descriptor write reached the heap at the reused address");
         }
+    }
+
+    #[test]
+    fn defer_guard_switch_parses_strictly_one() {
+        assert!(!parse_defer_guard(None));
+        assert!(!parse_defer_guard(Some("")));
+        assert!(!parse_defer_guard(Some("0")));
+        assert!(!parse_defer_guard(Some("true")));
+        assert!(!parse_defer_guard(Some("2")));
+        assert!(parse_defer_guard(Some("1")));
+        assert!(parse_defer_guard(Some(" 1 ")));
+    }
+
+    #[test]
+    fn defer_max_submits_parses_with_default_64() {
+        assert_eq!(parse_defer_max_submits(None), 64);
+        assert_eq!(parse_defer_max_submits(Some("not-a-number")), 64);
+        assert_eq!(parse_defer_max_submits(Some("0")), 0);
+        assert_eq!(parse_defer_max_submits(Some(" 16 ")), 16);
     }
 }

@@ -1,0 +1,107 @@
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -890,6 +890,12 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedDiskCacheLookupTime);
+     Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
+     if (Hit && !DiskCache.IsValidating()) {
++      if (auto Existing = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
++        Thread->FrontendDecoder->DelayedDisownBuffer();
++        Thread->FrontendDecoder->ValidateDisownedOrFree();
++        Thread->OpDispatcher->ValidateDisownedOrFree();
++        return Existing;
++      }
+       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
+       if (LoadedCode.BlockBegin) {
+         for (auto& CodePage : Hit->GuestPages) {
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -610,7 +610,7 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+     std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
+ #ifdef ARCHITECTURE_arm64
+     // Make memory write visible to other threads reading the same location
+-    asm volatile("dc cvau, %0; dsb ish" : : "r"(Record->HostCode) :);
++    asm volatile("dc cvau, %0; dsb ish" : : "r"(&Record->HostCode) :);
+ #endif
+ 
+     uint32_t LdrInst = 0;
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -128,11 +128,15 @@ struct GuestToHostMap {
+ 
+   void InvalidateRange(uint64_t Start, uint64_t Length) {
+     auto lk = AcquireWriteLock();
+-    // Erase delinks blocks by patching code. The block delinkers rely on this write window.
+-    FEXCore::Allocator::ScopedJITWrite JITWrite;
+ 
+     auto lower = CodePages.lower_bound(Start >> 12);
+     auto upper = CodePages.upper_bound((Start + Length - 1) >> 12);
++    if (lower == upper) {
++      return;
++    }
++
++    // Erase delinks blocks by patching code. The block delinkers rely on this write window.
++    FEXCore::Allocator::ScopedJITWrite JITWrite;
+ 
+     for (auto it = lower; it != upper; it++) {
+       for (const auto& Entry : it->second) {
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -12,9 +12,9 @@
+ #endif
+ 
+ namespace FEXCore::CPU {
+-static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
+-// We don't want to move above 128MB atm because that means we will have to encode longer jumps
+-static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
++static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 512;
++// Large workloads exceed 128MB of ARM64 JIT code; ExitFunctionLink falls back to indirect thunks past +/-128MB.
++static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 1024;
+ 
+ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+   : AllocatedSize(Size) {
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1201,8 +1201,11 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+   }
+ 
+   if (After && Status == STATUS_SUCCESS) {
+-    std::scoped_lock Lock(ThreadCreationMutex);
+-    InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
++    const auto Base = reinterpret_cast<uint64_t>(Address);
++    if (!Address || (Size && InvalidationTracker->MayAffectExecutable(Base, static_cast<uint64_t>(Size), PAGE_NOACCESS))) {
++      std::scoped_lock Lock(ThreadCreationMutex);
++      InvalidationTracker->InvalidateAlignedInterval(Base, static_cast<uint64_t>(Size), false);
++    }
+   }
+ }
+ 
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -46,6 +46,10 @@ public:
+ 
+   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
+ 
++  // Whether applying Prot to the page-aligned range can change executable tracking. A null Address (chosen by the
++  // kernel) checks only Prot, and a zero Size checks the first page.
++  bool MayAffectExecutable(uint64_t Address, uint64_t Size, ULONG Prot);
++
+   // Per-thread state carried from the Before to the After callback of one memory notification.
+   struct PendingMemoryChange {
+     bool Locked {};
+@@ -113,10 +117,6 @@ public:
+   }
+ 
+ private:
+-  // Whether applying Prot to the page-aligned range can change executable tracking. A null Address (chosen by the
+-  // kernel) checks only Prot, and a zero Size checks the first page.
+-  bool MayAffectExecutable(uint64_t Address, uint64_t Size, ULONG Prot);
+-
+   template<typename MutexType>
+   void BeginLockedChange(MutexType& Mutex, PendingMemoryChange* Pending) {
+     Mutex.lock();

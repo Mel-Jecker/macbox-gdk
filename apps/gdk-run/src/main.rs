@@ -5,6 +5,7 @@
 
 mod census;
 mod inspect;
+mod plugins;
 mod replay;
 mod run;
 mod shader;

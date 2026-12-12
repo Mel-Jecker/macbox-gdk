@@ -21,9 +21,9 @@ Usage:
 
 Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags always override):
   low-ram     <=18 GiB Mac:  Series S, 1280x720, no retina, max tex 128, FG off, tight RAM
-  balanced    24 GiB Mac:    Series S, 1280x720, no retina, max tex 256, FG on
-  high        32+ GiB Mac:   Series S, 1600x900, no retina, full textures, FG on
-  quality     32+ GiB Mac:   Series X, 1920x1080, no retina, full textures, full render scale, FG on
+  balanced    19–36 GiB Mac: Series S, 1280x720, no retina, max tex 256, FG on
+  high        37–48 GiB Mac: Series S, 1600x900, no retina, full textures, FG on
+  quality     >48 GiB Mac:   Series X, 1920x1080, no retina, full textures, full render scale, FG on
   bench       Benchmark:     Series S, 1280x720, no retina, max tex 256, FG off, stats=2, log=info
 
 Console & Backend:
@@ -42,7 +42,10 @@ Display & Upscaling:
   --display-mode <WxH[@Hz]>       Override DXGI output mode advertised to title (MACBOX_DISPLAY_MODE)
   --present-metalfx | --no-present-metalfx
                                   Toggle MetalFX Spatial present upscaling (MACBOX_PRESENT_METALFX)
-  --fg | --no-fg                  Toggle MetalFX Frame Generation (MACBOX_METALFX_FG)
+  --fg | --no-fg                  Toggle MetalFX Frame Generation (MACBOX_METALFX_FG). It needs
+                                  the title's FidelityFX temporal upscaler (depth and motion
+                                  vectors); some titles use it only with --console series-s or
+                                  another upscaler setting. The HUD shows FG only when it works
   --fps-hud | --no-fps-hud        In-window FPS/RAM HUD at launch; ` toggles it (MACBOX_FPS_HUD)
 
 Memory & Textures:
@@ -309,20 +312,27 @@ DETECTED_GIB=0
 DETECTED_CHIP=""
 detect_preset() {
     MEM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+    case "$MEM_BYTES" in ''|*[!0-9]*) MEM_BYTES=0 ;; esac
     DETECTED_GIB=$((MEM_BYTES / 1073741824))
     DETECTED_CHIP="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
     IS_HIGH_TIER=0
     case "$DETECTED_CHIP" in
         *Pro*|*Max*|*Ultra*) IS_HIGH_TIER=1 ;;
     esac
-    if [ "$DETECTED_GIB" -gt 0 ] && [ "$DETECTED_GIB" -le 18 ]; then
-        PRESET="low-ram"
-    elif [ "$DETECTED_GIB" -gt 0 ] && [ "$DETECTED_GIB" -le 28 ]; then
+    if [ "$DETECTED_GIB" -eq 0 ]; then
         PRESET="balanced"
+    elif [ "$DETECTED_GIB" -le 18 ]; then
+        PRESET="low-ram"
+    elif [ "$DETECTED_GIB" -le 36 ]; then
+        PRESET="balanced"
+    elif [ "$DETECTED_GIB" -le 48 ]; then
+        # Series X can grow a much larger unified-memory working set. Keep
+        # the automatic path on Series S through 48 GiB. A 36 GiB report
+        # found `balanced` stable where `quality` hit device page faults.
+        PRESET="high"
     elif [ -n "$DETECTED_CHIP" ] && [ "$IS_HIGH_TIER" -eq 0 ]; then
-        # Base-tier Apple Silicon (e.g. 32 GiB M4: 10 GPU cores, 120 GB/s, 4P+6E)
-        # has plenty of RAM for full textures but far less GPU/memory bandwidth
-        # than Pro/Max/Ultra; pick 'high' (Series S) instead of 'quality' (Series X).
+        # Base-tier Apple Silicon has far less GPU and memory bandwidth than
+        # Pro/Max/Ultra; stay on 'high' (Series S) whatever the RAM size.
         PRESET="high"
     else
         PRESET="quality"

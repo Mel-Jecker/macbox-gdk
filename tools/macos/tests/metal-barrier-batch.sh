@@ -6,11 +6,42 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/macbox-barrier-test.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 {
     sh "$root/metal-barrier-batch.sh"
+    echo 'typedef uint64_t u64; enum {'
+    sed -n '/^    K_DISPATCH = 1,/,/^};/p; /^static const u64 K_BARRIER_NO_IND =/p; /^static u64 compute_fence_run(/,/^}/p' "$root/metal-bridge.sh"
     cat <<'C'
 #include <assert.h>
 
 int main(void)
 {
+    u64 w[60] = {K_BARRIER | (2u << 16), 42, K_BARRIER | (1u << 16),
+                 K_INDIRECT | (17u << 16), 2, 1, 0, 12, 1, 0};
+    assert(compute_fence_run(w, 20, 3, 1, 0, 1) == 3);
+    assert(!compute_fence_run(w, 19, 3, 1, 0, 1));
+    assert(!compute_fence_run(w, 20, 1, 1, 0, 1));
+    assert(!compute_fence_run(w, 20, 3, 0, 0, 1));
+    w[0] |= K_BARRIER_NO_IND;
+    w[2] |= K_BARRIER_NO_IND;
+    assert(!compute_fence_run(w, 20, 3, 1, 0, 1));
+    assert(compute_fence_run(w, 20, 3, 1, 1, 1) == 3);
+    w[2] &= ~K_BARRIER_NO_IND;
+    for (int i = 4; i <= 9; i++) {
+        if (i == 6 || i == 7) continue;
+        w[i] ^= 1;
+        assert(!compute_fence_run(w, 20, 3, 1, 0, 0));
+        w[i] ^= 1;
+    }
+    w[3] = K_PASS | (53u << 16);
+    assert(!compute_fence_run(w, 56, 3, 1, 0, 1));
+    assert(compute_fence_run(w, 56, 3, 1, 0, 0) == 3);
+    w[3] = K_UPLOAD | (14u << 16);
+    assert(compute_fence_run(w, 17, 3, 1, 0, 1) == 3);
+    w[3] = K_DISPATCH | (12u << 16);
+    assert(!compute_fence_run(w, 15, 3, 1, 0, 0));
+    assert(compute_fence_run(w, 3, 3, 1, 0, 0) == 3);
+    assert(!compute_fence_run(w, 1, 3, 1, 0, 0));
+    w[0] = K_BARRIER;
+    assert(!compute_fence_run(w, 20, 3, 1, 0, 0));
+
     struct metal_barrier_batch batch = {0};
     assert(!metal_barrier_add(&batch, 0));
     assert(metal_barrier_add(&batch, 110));

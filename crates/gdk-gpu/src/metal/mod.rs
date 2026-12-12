@@ -27,7 +27,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bridge::ArchiveStatsArgs;
-#[cfg(test)]
 use bridge::RegionArgs;
 use bridge::{
     Bridge, Call, HostMemoryArgs, InitArgs, LayerArgs, MlockOpArgs, NewBufferArgs, PipelineArgs,
@@ -35,6 +34,11 @@ use bridge::{
 };
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
+
+/// Boost native motor levels by 25% within Core Haptics' intensity range.
+fn native_rumble_speed(speed: u16) -> u64 {
+    (u64::from(speed) * 5 / 4).min(u64::from(u16::MAX))
+}
 
 /// Whether `MACBOX_GPU=metal` asks for this backend (read once).
 pub(crate) fn on() -> bool {
@@ -504,6 +508,18 @@ impl Metal {
 
     /// Polls a native macOS GameController.framework controller (DualShock 4,
     /// DualSense, Xbox) at `slot`, returning `(buttons, lt, rt, lx, ly, rx, ry)`.
+    pub(crate) fn rumble_gamepad(&self, slot: usize, low: u16, high: u16) -> bool {
+        let mut a = bridge::RumbleGamepadArgs {
+            slot: slot as u64,
+            low: native_rumble_speed(low),
+            high: native_rumble_speed(high),
+            native: 0,
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::RumbleGamepad, &mut a) };
+        a.native != 0
+    }
+
     pub(crate) fn poll_gamepad(&self, slot: usize) -> Option<(u32, f32, f32, f32, f32, f32, f32)> {
         let mut a = bridge::PollGamepadArgs {
             slot: slot as u64,
@@ -761,7 +777,6 @@ impl Metal {
 
     /// Copies a 2D region of level 0, slice 0 of a shared texture from
     /// (`upload`) or into `memory`, rows `row_bytes` apart, on the CPU.
-    #[cfg(test)]
     pub(crate) fn texture_region(&self, texture: Handle, upload: bool, size: (u32, u32), memory: *mut u8, row_bytes: usize) {
         let mut a = RegionArgs {
             texture,
@@ -800,6 +815,9 @@ struct Presenting {
     last: Option<Instant>,
     sums: [u64; 9],
     report_ns: u64,
+    /// Cached shared RGBA8 texture for user-supplied plugin overlays.
+    plugin_overlay_tex: Option<(Handle, u32, u32)>,
+    plugin_overlay_gen: u64,
 }
 
 /// A frame longer than this is written on its own line (`MACBOX_METAL_STATS`).
@@ -828,6 +846,65 @@ impl Metal {
     /// Whether the window's Metal layer has already been attached.
     pub(crate) fn has_layer(&self) -> bool {
         HAS_LAYER.load(Ordering::Acquire)
+    }
+
+    /// Lazily uploads the composited RGBA8 plugin overlay texture when a plugin
+    /// has registered an overlay. Returns `0` with one atomic load when inactive.
+    fn sync_plugin_overlay(&self, p: &mut Presenting) -> Handle {
+        if !crate::plugin_overlay::is_active() {
+            if let Some((h, _, _)) = p.plugin_overlay_tex.take() {
+                self.release(h);
+                p.plugin_overlay_gen = 0;
+            }
+            return 0;
+        }
+        let (dw, dh) = if p.size.0 > 0 && p.size.1 > 0 {
+            (p.size.0 as u32, p.size.1 as u32)
+        } else {
+            crate::plugin_overlay::drawable_size()
+        };
+        let mut out = 0u64;
+        crate::plugin_overlay::with_composite(dw, dh, p.plugin_overlay_gen, |snap| {
+            let Some(s) = snap else { return };
+            if !s.has_content {
+                return;
+            }
+            let need_new = p.plugin_overlay_tex.is_none_or(|(_, tw, th)| tw != s.width || th != s.height);
+            if need_new {
+                if let Some((old, _, _)) = p.plugin_overlay_tex.take() {
+                    self.release(old);
+                }
+                const RGBA8_UNORM: u64 = 70;
+                if let Some(obj) = self.texture(TextureArgs {
+                    kind: 2,
+                    format: RGBA8_UNORM,
+                    width: u64::from(s.width),
+                    height: u64::from(s.height),
+                    usage: 1,
+                    storage: 0,
+                    ..Default::default()
+                }) {
+                    p.plugin_overlay_tex = Some((obj.handle, s.width, s.height));
+                    p.plugin_overlay_gen = 0;
+                }
+            }
+            if let Some((handle, tw, th)) = p.plugin_overlay_tex {
+                if !s.pixels.is_empty() || p.plugin_overlay_gen != s.generation {
+                    if !s.pixels.is_empty() {
+                        self.texture_region(
+                            handle,
+                            true,
+                            (tw, th),
+                            s.pixels.as_ptr() as *mut u8,
+                            (tw as usize) * 4,
+                        );
+                    }
+                    p.plugin_overlay_gen = s.generation;
+                }
+                out = handle;
+            }
+        });
+        out
     }
 
     /// True when the attached window moved or resized since the last refit
@@ -869,11 +946,15 @@ impl Metal {
             return;
         }
         HAS_LAYER.store(true, Ordering::Release);
+        let plugin_overlay = self.sync_plugin_overlay(&mut p);
         let waiting = crate::pipeline::waiting();
         let refit_word = u64::from(refit) | (waiting << 1);
-        let mut args = PresentArgs { frame, refit: refit_word, texture, overlay, ..Default::default() };
+        let mut args = PresentArgs { frame, refit: refit_word, texture, overlay, plugin_overlay, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
+        if args.width > 0 && args.height > 0 {
+            crate::plugin_overlay::set_drawable_size(args.width as u32, args.height as u32);
+        }
         let now = Instant::now();
         let sums = frame_sums();
         let interval = p.last.replace(now).map(|last| now - last);

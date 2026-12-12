@@ -388,9 +388,10 @@ fn first_time(kind: Kind, what: u8) -> bool {
 }
 
 /// Whether title texture `resource` is copied back: of a kind named, or
-/// mapped by the title to be read (`crate::resource::read_mapped`: the
-/// CPU reads what the GPU wrote, such as small metering targets). While
-/// the switch is off: one stored value looked at.
+/// mapped by the title to be read and still warm (`crate::resource::ReadMaps`,
+/// `crate::resource::read_mapped`: the CPU reads what the GPU wrote, such
+/// as small metering targets). While the switch is off: one stored value
+/// looked at.
 #[cfg(windows)]
 pub(crate) fn wanted(resource: This) -> bool {
     on()
@@ -888,6 +889,31 @@ pub(crate) fn land_all_metal(backs: &[Arc<MetalBack>]) {
         }
     }
     count(MICROS, started.elapsed().as_micros() as u64);
+}
+
+/// A cold read map of title texture `resource` (`crate::resource::ReadMaps::map`): what
+/// the GPU wrote to it while it was not copied back is copied into title
+/// memory now, before the title reads it. Only a GPU-written texture, whose
+/// Metal copy holds what the title should see; no wait for the title's
+/// work, which D3D12 has it finish before it maps. Whether it landed.
+#[cfg(windows)]
+pub(crate) fn catch_up_metal(resource: This) -> bool {
+    let Some(texture) = crate::metal::texture::texture(resource) else { return false };
+    // What the CPU wrote after the GPU's last write is the newer.
+    if !texture.gpu_written() || texture.gpu_order() <= crate::resource::cpu_write_order(resource) {
+        return false;
+    }
+    let Some(m) = crate::metal::metal() else { return false };
+    let Some(target) = MetalTarget::new(resource) else { return false };
+    let mut stream = crate::metal::Stream::default();
+    let Some((back, _held)) = record_metal(&mut stream, target) else { return false };
+    let Ok(serial) = m.submit(&mut stream) else { return false };
+    if m.wait(serial, std::time::Duration::from_secs(5)) < serial {
+        tracing::warn!(?resource, "a texture mapped to be read: its catch-up copy did not finish");
+        return false;
+    }
+    land_all_metal(&[back]);
+    true
 }
 
 /// Writes `bytes` into title memory at `at` as the layer writes its other

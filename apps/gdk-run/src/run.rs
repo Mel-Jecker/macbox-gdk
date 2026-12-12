@@ -331,9 +331,16 @@ pub fn run(
     if let Some(line) = gdk_gpu::profile::start(titled) {
         println!("profile        {line}");
     }
+    let mut loaded_plugins = crate::plugins::load_and_init(
+        title.id,
+        image.base(),
+        image.info().size_of_image as usize,
+        exe_name.as_ref(),
+    );
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let joined = main.join();
+    loaded_plugins.shutdown();
     gdk_gpu::shutdown();
     let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");

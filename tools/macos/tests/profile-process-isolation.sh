@@ -10,7 +10,7 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 mkdir -p "$tmp/project/tools/macos" "$tmp/bin"
-cp "$root/tools/macos/profile-harness.sh" "$tmp/project/tools/macos/profile-harness.sh"
+cp "$root/tools/macos/profile-harness.sh" "$root/tools/macos/run-log.sh" "$tmp/project/tools/macos/"
 cat > "$tmp/project/macbox.sh" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$$" > "$MACBOX_TEST_RUN_PIDFILE"
@@ -28,6 +28,7 @@ sleep 30 &
 other=$!
 export MACBOX_TEST_OTHER_PID="$other" MACBOX_TEST_RUN_PIDFILE="$tmp/started.pid" PATH="$tmp/bin:$PATH"
 sh "$tmp/project/tools/macos/profile-harness.sh" --duration 1 --out "$tmp/profile" > "$tmp/test.log" 2>&1
+[ -f "$tmp/profile/report.md" ]
 if ! kill -0 "$other" 2>/dev/null; then
     echo 'timed profile terminated an unrelated process' >&2
     exit 1

@@ -158,6 +158,50 @@ fn placed_buf_meta(shape_id: u32) -> Option<PlacedBufMeta> {
     meta
 }
 
+/// Only opt-in: the ordinary descriptor path does not allocate a cache.
+fn inline_buffer_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("MACBOX_METAL_BUFFER_CACHE").as_deref() == Ok("1"))
+}
+
+#[derive(Clone, Copy)]
+struct CachedInlineBuffer {
+    key: u64,
+    epoch: u64,
+    frame: u64,
+    va: u64,
+    size: u64,
+    unordered: bool,
+    entry: Entry,
+    words: [u32; 4],
+    stride: u32,
+    place: crate::metal::memory::Place,
+}
+
+impl CachedInlineBuffer {
+    fn matches(self, key: u64, epoch: u64, frame: u64) -> bool {
+        self.key == key && self.epoch == epoch && self.frame == frame
+    }
+}
+
+const INLINE_BUFFER_CACHE_LEN: usize = 4096;
+thread_local! {
+    static INLINE_BUFFER_CACHE: std::cell::RefCell<Box<[Option<CachedInlineBuffer>]>> =
+        std::cell::RefCell::new(vec![None; INLINE_BUFFER_CACHE_LEN].into_boxed_slice());
+}
+
+fn inline_buffer_cache_index(key: u64) -> usize {
+    (((key ^ (key >> 29)).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 52) as usize
+}
+
+/// Caller holds BUILDING.read, as for the existing wrap translation cache.
+fn lookup_inline_buffer(key: u64) -> Option<CachedInlineBuffer> {
+    let hit = INLINE_BUFFER_CACHE.with(|cache| cache.borrow()[inline_buffer_cache_index(key)])?;
+    let epoch = crate::metal::memory::epochs().0;
+    (hit.matches(key, epoch, crate::frame::current()) && !is_wrap_dead(hit.place.wrap_id))
+        .then_some(hit)
+}
+
 /// Chunk size (`1 << WRAP_CHUNK_SHIFT` = 1,024 slots) used by [`USES`] so
 /// per-slot buffer rewrites stay lock-free once their wrap is registered in the
 /// chunk, while `forget_uses` only scans chunks that touched the gone wrap.
@@ -998,14 +1042,14 @@ impl MetalHeap {
                     w += 1;
                 }
             }
-            self.sync_changed(&slots[..w]);
+            self.sync_changed(w, |n| slots[n]);
             return;
         }
-        self.sync_changed(slots);
+        self.sync_changed(slots.len(), |n| slots[n]);
     }
 
-    fn scan_changed_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) -> (Vec<(u32, u64)>, u64) {
-        let mut changed = Vec::with_capacity(64);
+    fn scan_changed_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) -> (Vec<u32>, u64) {
+        let mut changed = Vec::new();
         let mut scanned = 0u64;
         let key_diff = |slot_key: &AtomicU64, handle: u64| {
             // SAFETY: caller verified the region containing `[first, end)` is mapped,
@@ -1032,16 +1076,16 @@ impl MetalHeap {
                     let d3 = key_diff(&block[3], handle + 96);
                     if (d0 | d1 | d2 | d3) != 0 {
                         if d0 != 0 {
-                            changed.push((index, handle));
+                            changed.push(index);
                         }
                         if d1 != 0 {
-                            changed.push((index + 1, handle + 32));
+                            changed.push(index + 1);
                         }
                         if d2 != 0 {
-                            changed.push((index + 2, handle + 64));
+                            changed.push(index + 2);
                         }
                         if d3 != 0 {
-                            changed.push((index + 3, handle + 96));
+                            changed.push(index + 3);
                         }
                     }
                     index += 4;
@@ -1050,7 +1094,7 @@ impl MetalHeap {
                 for (lane, slot_key) in tail.iter().enumerate() {
                     let at = handle + ((lane as u64) << 5);
                     if key_diff(slot_key, at) != 0 {
-                        changed.push((index + lane as u32, at));
+                        changed.push(index + lane as u32);
                     }
                 }
             }
@@ -1071,7 +1115,7 @@ impl MetalHeap {
                 if (diffs[0] | diffs[1] | diffs[2] | diffs[3]) != 0 {
                     for (lane, diff) in diffs.into_iter().enumerate() {
                         if diff != 0 {
-                            changed.push((index + lane as u32, handle + lane as u64 * step));
+                            changed.push(index + lane as u32);
                         }
                     }
                 }
@@ -1081,7 +1125,7 @@ impl MetalHeap {
             for (lane, slot_key) in tail.iter().enumerate() {
                 let at = handle + lane as u64 * step;
                 if key_diff(slot_key, at) != 0 {
-                    changed.push((index + lane as u32, at));
+                    changed.push(index + lane as u32);
                 }
             }
         }
@@ -1102,7 +1146,7 @@ impl MetalHeap {
             return;
         }
         let t0 = timed.then(std::time::Instant::now);
-        self.sync_changed(&changed);
+        self.sync_range_indices(&changed, start, step);
         if let Some(t0) = t0 {
             super::note_metal_sync_detail(scanned, changed.len() as u64, t0.elapsed().as_nanos() as u64);
         }
@@ -1119,7 +1163,7 @@ impl MetalHeap {
         let (changed, scanned) = if slots_n >= 16_384 {
             use rayon::prelude::*;
             let workers = rayon::current_num_threads().clamp(1, 6);
-            let parts: Vec<(Vec<(u32, u64)>, u64)> = if ranges.len() >= workers {
+            let parts: Vec<(Vec<u32>, u64)> = if ranges.len() >= workers {
                 let chunk = ranges.len().div_ceil(workers);
                 ranges
                     .par_chunks(chunk)
@@ -1163,15 +1207,15 @@ impl MetalHeap {
             use rayon::prelude::*;
             let workers = rayon::current_num_threads().clamp(1, 6);
             let target = changed.len().div_ceil(workers).max(64);
-            let mut slices: Vec<&[(u32, u64)]> = Vec::with_capacity(workers);
+            let mut slices: Vec<&[u32]> = Vec::with_capacity(workers);
             let mut pos = 0usize;
             while pos < changed.len() {
                 let mut end = (pos + target).min(changed.len());
                 // Align cut to a 256-slot stripe boundary so sibling workers do
                 // not contend on the same `slot_locks` stripe.
                 if end < changed.len() {
-                    let stripe = changed[end - 1].0 >> 8;
-                    while end < changed.len() && (changed[end].0 >> 8) == stripe {
+                    let stripe = changed[end - 1] >> 8;
+                    while end < changed.len() && (changed[end] >> 8) == stripe {
                         end += 1;
                     }
                 }
@@ -1179,25 +1223,34 @@ impl MetalHeap {
                 pos = end;
             }
             if slices.len() >= 2 {
-                slices.par_iter().for_each(|slice| self.sync_changed(slice));
+                slices.par_iter().for_each(|slice| self.sync_range_indices(slice, start, step));
             } else {
-                self.sync_changed(&changed);
+                self.sync_range_indices(&changed, start, step);
             }
         } else {
-            self.sync_changed(&changed);
+            self.sync_range_indices(&changed, start, step);
         }
         if let Some(t0) = t0 {
             super::note_metal_sync_detail(scanned, changed.len() as u64, t0.elapsed().as_nanos() as u64);
         }
     }
 
-    fn sync_changed(&self, changed: &[(u32, u64)]) {
+    // Range scans need only a four-byte index per change. Derive the
+    // address from the same base and stride used to scan the mapped slots.
+    fn sync_range_indices(&self, indices: &[u32], start: u64, step: u64) {
+        self.sync_changed(indices.len(), |n| {
+            let index = indices[n];
+            (index, start + u64::from(index) * step)
+        });
+    }
+
+    fn sync_changed(&self, count: usize, slot: impl Fn(usize) -> (u32, u64)) {
         let timed = crate::metal::queue::stats_timing_on();
         let frame = crate::frame::current();
         let default_stand = stand_in(0).unwrap_or(0);
         let unwritten_entry = unwritten(self.sampler);
-        if changed.len() == 1 {
-            let (idx, handle) = changed[0];
+        if count == 1 {
+            let (idx, handle) = slot(0);
             let mut drop_item = None;
             let mut cache_insert = Vec::new();
             let mut placed_insert = Vec::new();
@@ -1285,7 +1338,7 @@ impl MetalHeap {
         {
             let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
             let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
-            let mut noted: Vec<(u64, u32)> = Vec::with_capacity(changed.len().min(512));
+            let mut noted: Vec<(u64, u32)> = Vec::with_capacity(count.min(512));
             let mut stripe_live: Vec<(u32, u64, u32, u32)> = Vec::with_capacity(64);
             let mut batch_keys: Vec<(u32, u32)> = Vec::with_capacity(64);
             let mut stripe_late: Vec<StripeLateEntry> = Vec::with_capacity(32);
@@ -1293,19 +1346,21 @@ impl MetalHeap {
             let mut placed_inserts: Vec<(u64, CachedMetalView)> = Vec::new();
             let forgot_before = super::views_forgot();
             let epoch_before = crate::metal::memory::wrap_epoch();
+            let cache_inline = inline_buffer_cache_enabled();
             let mut last_chunk_wrap: (u32, u64) = (u32::MAX, 0);
             let mut pos = 0usize;
-            while pos < changed.len() {
-                let sid = (changed[pos].0 as usize >> 8) & (SLOT_LOCKS - 1);
+            while pos < count {
+                let sid = (slot(pos).0 as usize >> 8) & (SLOT_LOCKS - 1);
                 let mut end_pos = pos + 1;
-                while end_pos < changed.len() && ((changed[end_pos].0 as usize >> 8) & (SLOT_LOCKS - 1)) == sid {
+                while end_pos < count && ((slot(end_pos).0 as usize >> 8) & (SLOT_LOCKS - 1)) == sid {
                     end_pos += 1;
                 }
                 let mut stripe = self.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
                 stripe_live.clear();
                 batch_keys.clear();
                 stripe_late.clear();
-                for &(idx, handle) in &changed[pos..end_pos] {
+                for n in pos..end_pos {
+                    let (idx, handle) = slot(n);
                     // Re-read under the stripe lock so a slower thread cannot overwrite a newer record.
                     // SAFETY: the caller verified the page containing `handle` is mapped.
                     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
@@ -1319,6 +1374,31 @@ impl MetalHeap {
                         k_clr += 1;
                         if let Some(d) = self.clear_in_stripe(&mut stripe, idx, unwritten_entry, Some(&mut stripe_late)) {
                             drops.push(d);
+                        }
+                    } else if cache_inline
+                        && !self.sampler
+                        && (kind == super::inline::CONSTANT || kind == super::inline::PLACED)
+                        && let Some(hit) = lookup_inline_buffer(key)
+                        && (kind != super::inline::CONSTANT || hit.entry.view == default_stand)
+                    {
+                        if kind == super::inline::CONSTANT {
+                            k_cbv += 1;
+                        } else {
+                            k_plc += 1;
+                        }
+                        // Keep tracking, pinning and residency identical to translation.
+                        pages::name_holding(hit.va, hit.size);
+                        crate::metal::memory::use_cached_inline_place(hit.place, hit.va, hit.size);
+                        let (d, n) = self.store_inline_buffer_in_stripe(
+                            &mut stripe, idx, key, hit.va, hit.size, hit.unordered, hit.entry,
+                            hit.place.wrap_id, hit.entry.view, 0, hit.words, hit.stride,
+                            epoch_before, &mut last_chunk_wrap, Some(&mut stripe_late),
+                        );
+                        if let Some(d) = d {
+                            drops.push(d);
+                        }
+                        if let Some(n) = n {
+                            noted.push(n);
                         }
                     } else if !self.sampler && let Some((addr, size)) = super::inline::constant_parts(i, generation) {
                         k_cbv += 1;
@@ -1592,27 +1672,63 @@ impl MetalHeap {
         )>,
         Option<(u64, u32)>,
     ) {
-        let idx_u = index as usize;
-        let bit = 1u64 << (idx_u & 63);
         pages::name_holding(va, size);
-        let (entry, wrap_id, null_view, missed_va) = match crate::metal::memory::translate(va, size) {
-            Some(p) => {
-                // Cut short: re-mirror this slot when the rest arrives, as typed views do.
-                let wait = if (p.left as u64) < size { cut_waits_on(va, size) } else { 0 };
-                (
-                    Entry { gpu: p.gpu, view: stand, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) },
-                    p.wrap_id,
-                    stand,
-                    wait,
-                )
+        let (entry, wrap_id, null_view, missed_va) = match crate::metal::memory::translate_checked(va, size) {
+            Some((p, single)) => {
+                // Do not cache partial mappings, multi-wrap spans or stand-ins.
+                let complete = (p.left as u64) >= size;
+                let wait = if complete { 0 } else { cut_waits_on(va, size) };
+                let entry = Entry { gpu: p.gpu, view: stand, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) };
+                if single && complete && size != 0 && p.wrap_id != 0 && inline_buffer_cache_enabled() {
+                    let hit = CachedInlineBuffer {
+                        key, epoch: crate::metal::memory::epochs().0, frame: crate::frame::current(),
+                        va, size, unordered, entry, words, stride: stride_val, place: p,
+                    };
+                    INLINE_BUFFER_CACHE.with(|cache| cache.borrow_mut()[inline_buffer_cache_index(key)] = Some(hit));
+                }
+                (entry, p.wrap_id, stand, wait)
             }
             None => (
                 Entry { gpu: 0, view: stand, metadata: 0 },
-                0u64,
+                0,
                 if null_view_always_stand { stand } else { 0 },
                 va,
             ),
         };
+        self.store_inline_buffer_in_stripe(
+            stripe, index, key, va, size, unordered, entry, wrap_id, null_view,
+            missed_va, words, stride_val, epoch_before, last_chunk_wrap, late_batch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn store_inline_buffer_in_stripe(
+        &self,
+        stripe: &mut HashMap<u32, Arc<crate::metal::texture::MetalTexture>>,
+        index: u32,
+        key: u64,
+        va: u64,
+        size: u64,
+        unordered: bool,
+        entry: Entry,
+        wrap_id: u64,
+        null_view: u64,
+        missed_va: u64,
+        words: [u32; 4],
+        stride_val: u32,
+        epoch_before: u64,
+        last_chunk_wrap: &mut (u32, u64),
+        late_batch: Option<&mut Vec<StripeLateEntry>>,
+    ) -> (
+        Option<(
+            Option<super::ViewPin>,
+            Option<Arc<crate::metal::texture::MetalTexture>>,
+            Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+        )>,
+        Option<(u64, u32)>,
+    ) {
+        let idx_u = index as usize;
+        let bit = 1u64 << (idx_u & 63);
         let mut old_tex = None;
         let mut old_depth = None;
         if (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
@@ -4473,6 +4589,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inline_buffer_cache_rejects_a_reused_slot_or_stale_mapping() {
+        let key = 0x1000_0000_0000_0001;
+        let slot = inline_buffer_cache_index(key);
+        let collision = (1..=100_000)
+            .map(|delta| key + delta)
+            .find(|&other| inline_buffer_cache_index(other) == slot)
+            .expect("a colliding descriptor key");
+        let hit = CachedInlineBuffer {
+            key, epoch: 4, frame: 9, va: 0x10000, size: 16, unordered: false,
+            entry: Entry::default(), words: [0; 4], stride: 0,
+            place: crate::metal::memory::Place {
+                handle: 1, offset: 0, wrap_offset: 0, gpu: 0x20000, left: 64,
+                id: None, wrap_id: 1,
+            },
+        };
+        assert!(hit.matches(key, 4, 9));
+        assert!(!hit.matches(collision, 4, 9));
+        assert!(!hit.matches(key, 5, 9));
+        assert!(!hit.matches(key, 4, 10));
+    }
+
+    #[test]
     fn placed_texture_shard_spaces_sweeps_and_enforces_its_limit() {
         let view = || CachedMetalView {
             generation: 1,
@@ -4553,8 +4691,19 @@ mod tests {
     #[cfg(macbox_dxc_metal)]
     #[test]
     fn typed_buffer_views_read_and_write_in_their_format() {
+        check_typed_buffer_format(false);
+    }
+
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn srgb_typed_buffer_view_decodes_colors() {
+        check_typed_buffer_format(true);
+    }
+
+    #[cfg(macbox_dxc_metal)]
+    fn check_typed_buffer_format(srgb: bool) {
         use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
-        let name = "typed_buffer_views_read_and_write_in_their_format";
+        let name = if srgb { "srgb_typed_buffer_view_decodes_colors" } else { "typed_buffer_views_read_and_write_in_their_format" };
         let Some(m) = crate::metal::metal() else {
             println!("SKIPPED {name}: no Metal bridge");
             return;
@@ -4587,9 +4736,9 @@ mod tests {
             // SAFETY: inside `data`.
             unsafe { ((data + (4 + k) * 4) as *mut [u8; 4]).write([k as u8, 2 * k as u8, 3 * k as u8, 255]) };
         }
-        // An RGBA8_UNORM SRV of 64 elements from element 4; an R32_UINT UAV of 64.
+        // An RGBA8 (linear or sRGB) SRV of 64 elements from element 4; an R32_UINT UAV of 64.
         let mut srv = [0u32; 10];
-        (srv[0], srv[1], srv[4], srv[6]) = (28, 1, 4, 64);
+        (srv[0], srv[1], srv[4], srv[6]) = (if srgb { 29 } else { 28 }, 1, 4, 64);
         let mut uav_desc = [0u32; 10];
         (uav_desc[0], uav_desc[1], uav_desc[4]) = (42, 1, 64);
         let entries = [
@@ -4611,7 +4760,16 @@ mod tests {
         // SAFETY: the outputs' first words; the GPU is done.
         let (floats, words) = unsafe { (std::slice::from_raw_parts(out as *const f32, 64), std::slice::from_raw_parts(uav as *const u32, 16)) };
         for k in 0..16 {
-            let want = [k as f32 / 255.0, 2.0 * k as f32 / 255.0, 3.0 * k as f32 / 255.0, 1.0];
+            let decode = |x: f32| {
+                if !srgb {
+                    x
+                } else if x <= 0.04045 {
+                    x / 12.92
+                } else {
+                    ((x + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let want = [decode(k as f32 / 255.0), decode(2.0 * k as f32 / 255.0), decode(3.0 * k as f32 / 255.0), 1.0];
             for (j, w) in want.iter().enumerate() {
                 assert!((floats[k * 4 + j] - w).abs() < 1e-3, "texel {k} channel {j}: {} for {w}", floats[k * 4 + j]);
             }
@@ -4905,6 +5063,30 @@ mod tests {
         assert!(finished, "the GPU did not finish");
         assert_eq!(errors, 0, "a typed view read in another kind faulted the GPU");
         assert!(done.iter().all(|&w| w == 1), "the shader ran to its end: {done:?}");
+    }
+
+    #[test]
+    fn range_scans_preserve_indices_across_strides_gaps_and_tails() {
+        let Some(h) = MetalHeap::new(false, 16) else {
+            println!("SKIPPED range scan: no Metal bridge");
+            return;
+        };
+        for stride in [4usize, 8, 16] {
+            let mut heap = vec![0u32; 16 * stride];
+            for index in [1, 3, 5, 6, 8, 10, 15] {
+                heap[index * stride] = VIEW_TAG;
+                heap[index * stride + 1] = 123;
+            }
+            h.keys[3].store(123, Ordering::Relaxed);
+            h.keys[11].store(99, Ordering::Relaxed);
+            let start = heap.as_ptr() as u64;
+            let step = (stride * 4) as u64;
+            let (changed, scanned) = h.scan_changed_ranges(&[(1, 6), (8, 12), (15, 17)], start, step);
+            assert_eq!(scanned, 10);
+            assert_eq!(changed, [1, 5, 8, 10, 11, 15]);
+            h.keys[3].store(0, Ordering::Relaxed);
+            h.keys[11].store(0, Ordering::Relaxed);
+        }
     }
 
     #[test]

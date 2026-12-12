@@ -1,0 +1,90 @@
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -638,6 +638,12 @@
+         Thread->OpDispatcher->FlushRegisterCache(true);
+ 
+         if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
++          // Non-SRA cached state (AVX high 128-bit lanes on non-SVE hosts, DF,
++          // MMX) is backed by CPUState memory rather than fixed host registers.
++          // Exception reconstruction reads those slots directly from CPUState,
++          // so flush dirty values before any instruction that can fault while
++          // keeping RegCache.Cached warm for subsequent in-block reads.
++          Thread->OpDispatcher->FlushContextWrittenForFault();
+           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
+         }
+ 
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -255,7 +255,7 @@
+   // The current version of the diskcache.
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+-  static constexpr uint16_t FormatVersion = 44;
++  static constexpr uint16_t FormatVersion = 4401;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1298,6 +1298,58 @@
+     RegCache.Partial &= ~Mask;
+   }
+ 
++  // Flush dirty non-SRA cached state (AVX high 128-bit lanes, DF, MMX) to
++  // CPUState before an instruction that may fault, without invalidating
++  // RegCache.Cached so later instructions in the same block continue reusing
++  // the host SSA value without reloading from CPUState.
++  void FlushContextWrittenForFault() {
++    constexpr uint64_t MMXMask = ((1ull << (MM7Index - MM0Index + 1)) - 1) << MM0Index;
++    constexpr uint64_t DFMask = 1ull << DFIndex;
++    constexpr uint64_t AVXHighMask = ((1ull << (AVXHigh15Index - AVXHigh0Index + 1)) - 1) << AVXHigh0Index;
++    constexpr uint64_t NonSRAMask = MMXMask | DFMask | AVXHighMask;
++
++    uint64_t Bits = RegCache.Written & NonSRAMask;
++    if (Bits == 0) {
++      return;
++    }
++
++    while (Bits != 0) {
++      uint32_t Index = 63 - std::countl_zero(Bits);
++      Ref Value = RegCache.Value[Index];
++
++      if (Index == DFIndex) {
++        _StoreContextGPR(OpSize::i8Bit, Value, offsetof(Core::CPUState, flags[X86State::RFLAG_DF_RAW_LOC]));
++      } else {
++        bool Partial = RegCache.Partial & (1ull << Index);
++        auto Size = Partial ? OpSize::i64Bit : CacheIndexToOpSize(Index);
++        uint64_t NextBit = (1ull << (Index - 1));
++        uint32_t Offset = CacheIndexToContextOffset(Index);
++        auto Class = CacheIndexClass(Index);
++        LOGMAN_THROW_A_FMT(Offset != ~0U, "Invalid offset");
++
++        const auto SizeInt = IR::OpSizeToSize(Size);
++        if ((Bits & NextBit) && !Partial && !(RegCache.Partial & NextBit) && Size >= OpSize::i32Bit &&
++            CacheIndexToContextOffset(Index - 1) == Offset - SizeInt && (Offset - SizeInt) / SizeInt < 64) {
++          LOGMAN_THROW_A_FMT(CacheIndexClass(Index - 1) == Class, "construction");
++          LOGMAN_THROW_A_FMT((Offset % SizeInt) == 0, "construction");
++          Ref ValueNext = RegCache.Value[Index - 1];
++
++          _StoreContextPair(Size, Class, ValueNext, Value, Offset - SizeInt);
++          Bits &= ~NextBit;
++        } else {
++          StoreContextHelper(Size, Class, Value, Offset);
++          if (Partial && Index >= MM0Index && Index <= MM7Index) {
++            _StoreContextGPR(OpSize::i16Bit, Constant(0xFFFF), Offset + 8);
++          }
++        }
++      }
++
++      Bits &= ~(1ull << Index);
++    }
++
++    RegCache.Written &= ~NonSRAMask;
++  }
++
+   IR::OpSize GetGPROpSize() const {
+     return Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit;
+   }

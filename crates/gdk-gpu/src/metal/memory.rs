@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Mutex, Once, OnceLock, RwLock};
 
 use super::Handle;
 
@@ -65,14 +65,24 @@ pub(crate) struct Wrap {
     pub(crate) owned: bool,
     /// True once `translate` or `span` handed out this wrap to GPU work.
     pub(crate) touched: AtomicBool,
-    /// True while this wrap's buffer has not yet been added to Metal's residency
-    /// set (`MACBOX_METAL_LAZY_RESIDENCY=1`).
-    pub(crate) lazy: AtomicBool,
+    /// Serializes first-use residency and page-table registration for lazy wraps.
+    promotion: Option<Once>,
     /// Frame when this wrap or span was last returned to GPU work (for cold span eviction).
     pub(crate) last_used: AtomicU64,
 }
 
 impl Wrap {
+    fn promote_if_lazy(&self, register: impl FnOnce()) {
+        if let Some(promotion) = &self.promotion {
+            promotion.call_once(register);
+        }
+    }
+
+    #[inline]
+    fn is_lazy(&self) -> bool {
+        self.promotion.as_ref().is_some_and(|p| !p.is_completed())
+    }
+
     #[inline]
     fn new_page_id(id: Option<u32>) -> AtomicU32 {
         AtomicU32::new(id.unwrap_or(NO_PAGE_ID))
@@ -595,17 +605,16 @@ fn place_in(start: usize, w: &Wrap, va: usize) -> Place {
     if !w.touched.load(Ordering::Relaxed) {
         w.touched.store(true, Ordering::Release);
     }
-    if w.lazy.load(Ordering::Acquire) {
+    w.promote_if_lazy(|| {
         if let Some(m) = super::metal() {
             m.set_resident(w.handle, true);
         }
-        if w.lazy.swap(false, Ordering::AcqRel)
-            && w.page_id().is_none()
+        if w.page_id().is_none()
             && let Some(id) = super::pages::added(start as u64, w.len as u64, w.gpu)
         {
             w.set_page_id(Some(id));
         }
-    }
+    });
     touch_used(w);
     Place {
         handle: w.handle,
@@ -924,7 +933,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
                 wrap_id: next_wrap_id(),
                 owned: false,
                 touched: AtomicBool::new(true),
-                lazy: AtomicBool::new(false),
+                promotion: None,
                 last_used: AtomicU64::new(now),
             },
             None,
@@ -953,7 +962,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
                 wrap_id: next_wrap_id(),
                 owned: true,
                 touched: AtomicBool::new(true),
-                lazy: AtomicBool::new(false),
+                promotion: None,
                 last_used: AtomicU64::new(now),
             },
             Some((m, made.handle)),
@@ -1374,6 +1383,14 @@ pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
     translate_checked(va, len).map(|(p, _)| p)
 }
 
+/// Preserve the cached-translation side effects. The caller has validated the
+/// single wrap against the current frame and unmap epoch under BUILDING.read.
+pub(crate) fn use_cached_inline_place(place: Place, va: u64, len: u64) {
+    collect(place.handle, place.wrap_id);
+    note_page_used(va, len);
+    ensure_resident(place.handle);
+}
+
 /// Like [`translate`], also reporting whether the returned `Place` is a single
 /// contiguous wrap (safe to range-cache for smaller sub-ranges while
 /// `unmap_epoch` is unchanged) rather than a multi-wrap span.
@@ -1406,9 +1423,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         }
         None
     }) {
-        collect(hit.handle, hit.wrap_id);
-        note_page_used(va, len);
-        ensure_resident(hit.handle);
+        use_cached_inline_place(hit, va, len);
         return Some((hit, is_single));
     }
     let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -1619,7 +1634,7 @@ fn span(map: &BTreeMap<usize, Box<Wrap>>, va: usize, len: usize) -> Option<Place
                 wrap_id: next_wrap_id(),
                 owned: false,
                 touched: AtomicBool::new(true),
-                lazy: AtomicBool::new(false),
+                promotion: None,
                 last_used: AtomicU64::new(now),
             },
             None,
@@ -1648,7 +1663,7 @@ fn span(map: &BTreeMap<usize, Box<Wrap>>, va: usize, len: usize) -> Option<Place
                 wrap_id: next_wrap_id(),
                 owned: true,
                 touched: AtomicBool::new(true),
-                lazy: AtomicBool::new(false),
+                promotion: None,
                 last_used: AtomicU64::new(now),
             },
             Some((m, made.handle)),
@@ -1739,7 +1754,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                     wrap_id: next_wrap_id(),
                     owned: false,
                     touched: AtomicBool::new(false),
-                    lazy: AtomicBool::new(false),
+                    promotion: None,
                     last_used: AtomicU64::new(crate::frame::current()),
                 },
             );
@@ -1783,7 +1798,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                 wrap_id: next_wrap_id(),
                 owned: false,
                 touched: AtomicBool::new(false),
-                lazy: AtomicBool::new(false),
+                promotion: None,
                 last_used: AtomicU64::new(crate::frame::current()),
             },
         );
@@ -1891,13 +1906,16 @@ fn note_page_used(va: u64, len: u64) {
 static COLD_OUT: Mutex<Option<std::collections::HashMap<Handle, usize>>> = Mutex::new(None);
 static COLD_OUT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static COLD_BACK: AtomicU64 = AtomicU64::new(0);
-const COLD_FRAMES: u32 = 1200;
-const COLD_MIN_LEN: usize = 4 << 20;
+const COLD_FRAMES: u32 = 300;
+const COLD_MIN_LEN: usize = 1 << 20;
 
 fn cold_unresident_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("MACBOX_COLD_UNRESIDENT").is_ok_and(|v| v.trim() == "1");
+        let on = !matches!(
+            std::env::var("MACBOX_COLD_UNRESIDENT").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE")
+        );
         if on {
             tracing::info!(
                 cold_frames = COLD_FRAMES,
@@ -1911,21 +1929,35 @@ fn cold_unresident_enabled() -> bool {
 
 #[inline]
 fn ensure_resident(handle: Handle) {
-    if COLD_OUT_COUNT.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let was_out = COLD_OUT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .and_then(|m| m.remove(&handle))
-        .is_some();
-    if was_out {
-        COLD_OUT_COUNT.fetch_sub(1, Ordering::Relaxed);
-        COLD_BACK.fetch_add(1, Ordering::Relaxed);
+    ensure_resident_with(handle, &COLD_OUT, &COLD_OUT_COUNT, &COLD_BACK, |handle| {
         if let Some(m) = super::metal() {
             m.set_resident(handle, true);
         }
+    });
+}
+
+fn ensure_resident_with(
+    handle: Handle,
+    cold_out: &Mutex<Option<std::collections::HashMap<Handle, usize>>>,
+    count: &AtomicUsize,
+    back: &AtomicU64,
+    restore: impl FnOnce(Handle),
+) {
+    if count.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut guard = cold_out.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else { return };
+    if !map.contains_key(&handle) {
+        return;
+    }
+    // Keep the marker and count visible while Metal is restoring residency.
+    // Another translation must not take the fast path or reuse this handle
+    // until the bridge call has returned.
+    restore(handle);
+    if map.remove(&handle).is_some() {
+        count.fetch_sub(1, Ordering::Release);
+        back.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1944,7 +1976,7 @@ fn cold_unresident_pass(frame: u64) {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         let mut cands = Vec::new();
         for (&start, w) in map.iter() {
-            if !w.owned || w.len < COLD_MIN_LEN || w.lazy.load(Ordering::Acquire) {
+            if !w.owned || w.len < COLD_MIN_LEN || w.is_lazy() {
                 continue;
             }
             if frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < u64::from(COLD_FRAMES) {
@@ -2003,11 +2035,11 @@ fn cold_unresident_pass(frame: u64) {
                 && !pin_state.as_ref().is_some_and(|s| s.counts.contains_key(&h))
                 && map.get(&start).is_some_and(|w| {
                     w.handle == h
-                        && !w.lazy.load(Ordering::Acquire)
+                        && !w.is_lazy()
                         && frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) >= u64::from(COLD_FRAMES)
                 });
             if still_cold && out.insert(h, len).is_none() {
-                COLD_OUT_COUNT.fetch_add(1, Ordering::Relaxed);
+                COLD_OUT_COUNT.fetch_add(1, Ordering::Release);
                 m.set_resident(h, false);
                 added += 1;
             }
@@ -2090,7 +2122,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for (&start, w) in map.iter() {
-            if !w.owned || w.touched.load(Ordering::Acquire) || w.lazy.load(Ordering::Acquire) {
+            if !w.owned || w.touched.load(Ordering::Acquire) || w.is_lazy() {
                 continue;
             }
             let last_used = w.last_used.load(Ordering::Relaxed);
@@ -2170,7 +2202,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
                         && w.len == orig_len
                         && w.owned
                         && !w.touched.load(Ordering::Acquire)
-                        && !w.lazy.load(Ordering::Acquire)
+                        && !w.is_lazy()
                         && frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) >= MIN_AGE =>
                 {
                     (w.handle, w.page_id())
@@ -2297,7 +2329,7 @@ fn wrap_one_opts(at: usize, len: usize, lazy: bool) {
                             wrap_id: next_wrap_id(),
                             owned: true,
                             touched: AtomicBool::new(false),
-                            lazy: AtomicBool::new(lazy),
+                            promotion: lazy.then(Once::new),
                             last_used: AtomicU64::new(crate::frame::current()),
                         },
                     );
@@ -2362,7 +2394,7 @@ fn wrap_one_opts(at: usize, len: usize, lazy: bool) {
                         wrap_id: next_wrap_id(),
                         owned: true,
                         touched: AtomicBool::new(false),
-                        lazy: AtomicBool::new(lazy),
+                        promotion: lazy.then(Once::new),
                         last_used: AtomicU64::new(crate::frame::current()),
                     },
                 );
@@ -2494,7 +2526,7 @@ pub(crate) fn bury_view(handle: super::Handle) {
 
 /// Releases a wrap or span once no list may still name it.
 fn bury_wrap(w: &Wrap) {
-    if COLD_OUT_COUNT.load(Ordering::Relaxed) > 0
+    if COLD_OUT_COUNT.load(Ordering::Acquire) > 0
         && COLD_OUT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2502,7 +2534,7 @@ fn bury_wrap(w: &Wrap) {
             .and_then(|m| m.remove(&w.handle))
             .is_some()
     {
-        COLD_OUT_COUNT.fetch_sub(1, Ordering::Relaxed);
+        COLD_OUT_COUNT.fetch_sub(1, Ordering::Release);
     }
     bury(w.handle);
 }
@@ -3354,6 +3386,105 @@ pub(crate) fn debug_stats() -> String {
 mod tests {
     use super::*;
 
+    struct ColdFixture {
+        out: Mutex<Option<std::collections::HashMap<Handle, usize>>>,
+        count: AtomicUsize,
+        back: AtomicU64,
+    }
+
+    impl ColdFixture {
+        fn new(handles: &[Handle]) -> Self {
+            Self {
+                out: Mutex::new(Some(handles.iter().map(|&h| (h, 1)).collect())),
+                count: AtomicUsize::new(handles.len()),
+                back: AtomicU64::new(0),
+            }
+        }
+
+        fn ensure(&self, handle: Handle, restore: impl FnOnce(Handle)) {
+            ensure_resident_with(handle, &self.out, &self.count, &self.back, restore);
+        }
+    }
+
+    fn concurrent_cold_restores(second: Handle) {
+        use std::{sync::{Arc, mpsc}, thread, time::Duration};
+        const FIRST: Handle = 1;
+        let handles = if second == FIRST { vec![FIRST] } else { vec![FIRST, second] };
+        let state = Arc::new(ColdFixture::new(&handles));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let first = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || state.ensure(FIRST, |h| {
+                assert_eq!(h, FIRST);
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }))
+        };
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("first restore started");
+        let while_restoring = state.count.load(Ordering::Acquire);
+        let back_while_restoring = state.back.load(Ordering::Relaxed);
+        let second_thread = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                state.ensure(second, |h| { assert_eq!(h, second); });
+                done_tx.send(()).unwrap();
+            })
+        };
+        started_rx.recv_timeout(Duration::from_secs(5)).expect("second started");
+        let returned_early = done_rx.recv_timeout(Duration::from_millis(250)).is_ok();
+        release_tx.send(()).unwrap();
+        first.join().unwrap();
+        second_thread.join().unwrap();
+        assert_eq!(while_restoring, handles.len(), "a pending restore must remain counted");
+        assert_eq!(back_while_restoring, 0, "a pending restore is not yet complete");
+        assert!(!returned_early, "another lookup must wait until the restore finishes");
+        assert_eq!(state.count.load(Ordering::Acquire), 0);
+        assert_eq!(state.back.load(Ordering::Relaxed), handles.len() as u64);
+        assert!(state.out.lock().unwrap().as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_cold_restore_of_same_handle_waits() {
+        concurrent_cold_restores(1);
+    }
+
+    #[test]
+    fn concurrent_cold_restore_of_distinct_handles_stays_consistent() {
+        concurrent_cold_restores(2);
+    }
+
+    #[test]
+    fn cold_restore_fast_path_and_unrelated_handle_leave_state_unchanged() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let empty = ColdFixture::new(&[]);
+        let lock = empty.out.lock().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::scope(|s| {
+            let worker = s.spawn(|| {
+                empty.ensure(1, |_| panic!("empty fast path must not restore"));
+                done_tx.send(()).unwrap();
+            });
+            let bypassed_lock = done_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+            drop(lock);
+            worker.join().unwrap();
+            assert!(bypassed_lock, "empty fast path must not acquire the mutex");
+        });
+        assert_eq!(empty.count.load(Ordering::Relaxed), 0);
+        assert_eq!(empty.back.load(Ordering::Relaxed), 0);
+        let one = ColdFixture::new(&[1]);
+        one.ensure(2, |_| panic!("unrelated handle must not restore"));
+        assert_eq!(one.count.load(Ordering::Relaxed), 1);
+        assert_eq!(one.back.load(Ordering::Relaxed), 0);
+        assert_eq!(one.out.lock().unwrap().as_ref().unwrap().len(), 1);
+        one.ensure(1, |_| {});
+        assert_eq!(one.count.load(Ordering::Relaxed), 0);
+        assert_eq!(one.back.load(Ordering::Relaxed), 1);
+    }
+
     /// A CPU-only commit deferred with split wraps on, of which GPU work
     /// promoted one middle chunk, is freed with `unwrap(at, 0)`: the whole
     /// commit's length is recorded, so the deferred pieces before and after
@@ -3429,12 +3560,43 @@ mod tests {
                     wrap_id: at as u64,
                     owned: true,
                     touched: AtomicBool::new(false),
-                    lazy: AtomicBool::new(false),
+                    promotion: None,
                     last_used: AtomicU64::new(0),
                 },
             );
         }
         table
+    }
+
+    #[test]
+    fn concurrent_first_use_waits_for_lazy_wrap_registration() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let start = 0x10000;
+        let mut table = map(&[(start, 0x10000, 0x9000_0000)]);
+        let wrap = table.map.get_mut(&start).unwrap();
+        wrap.promotion = Some(Once::new());
+        wrap.set_page_id(None);
+        let wrap = &**wrap;
+        let (entered, registering) = mpsc::sync_channel(0);
+        let (ready, reading) = mpsc::sync_channel(0);
+        let (returned, observed) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                wrap.promote_if_lazy(|| {
+                    entered.send(()).unwrap();
+                    reading.recv().unwrap();
+                    // Keep registration in flight while the second lookup runs.
+                    let _ = observed.recv_timeout(Duration::from_millis(200));
+                    wrap.set_page_id(Some(7));
+                });
+            });
+            registering.recv().unwrap();
+            ready.send(()).unwrap();
+            let place = place_in(start, wrap, start);
+            let _ = returned.send(());
+            assert_eq!(place.id, Some(7));
+        });
     }
 
     #[test]

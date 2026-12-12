@@ -5,6 +5,13 @@ xtask = "run --quiet --package xtask --"
 [target.x86_64-pc-windows-gnullvm]
 linker = "tools/macos/gnullvm-cc.sh"
 
+# macOS ARM64EC cross build for native ARM64 Wine (see docs/macos-arm64.md).
+[target.arm64ec-pc-windows-msvc]
+linker = "tools/macos/arm64ec-lld-link.sh"
+
 [env]
 CC_x86_64_pc_windows_gnullvm = { value = "tools/macos/gnullvm-cc.sh", relative = true }
 AR_x86_64_pc_windows_gnullvm = "/opt/homebrew/opt/llvm/bin/llvm-ar"
+CC_arm64ec_pc_windows_msvc = { value = "tools/macos/arm64ec-cc.sh", relative = true }
+CXX_arm64ec_pc_windows_msvc = { value = "tools/macos/arm64ec-cc.sh", relative = true }
+AR_arm64ec_pc_windows_msvc = "/opt/homebrew/opt/llvm/bin/llvm-ar"

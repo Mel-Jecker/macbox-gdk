@@ -2694,6 +2694,32 @@ impl Tracked {
         split_runs(&pages, from, to, &unmapped)
     }
 
+    /// Returns the changed byte runs of `[from, to)` without re-guarding the
+    /// pages or removing them from `changed`, so intra-frame writes to already
+    /// opened pages do not re-trigger write faults until frame-end.
+    pub(crate) fn take_deferred(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let (from, to) = (from.max(self.start), to.min(self.end));
+        if from >= to {
+            return Vec::new();
+        }
+        if has_pending_opens() && HOLDING_DEPTH.with(|d| d.get() == 0) {
+            let map = map_read();
+            let _prot = prot_write(&map);
+        }
+        let pages: Vec<usize> = {
+            #[cfg(feature = "diagnostics")]
+            let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
+            let changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "diagnostics")]
+            drop(waited);
+            changed.range(from / PAGE..to.div_ceil(PAGE)).copied().collect()
+        };
+        if pages.is_empty() {
+            return Vec::new();
+        }
+        split_runs(&pages, from, to, &[]).0
+    }
+
     /// mac (`MACBOX_PREP_FLUSH`, `crate::prep_cut`): [`Tracked::take_split`]
     /// of many ranges of many trackers at once (`reqs`: tracker, from, to),
     /// in that order: all unique pages are globally sorted, deduplicated, and
@@ -3938,15 +3964,16 @@ impl RuntimeRegions {
 /// Marks `[first, last)` and all its aliased pages changed under `map`/`prot`
 /// without executing `VirtualProtect`.
 fn mark_changed_with_aliases(map: &MapState, prot: &mut ProtState, first: usize, last: usize, save: bool) {
-    let others: Vec<usize> = map.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
     #[cfg(feature = "diagnostics")]
     {
-        let held = others.iter().filter(|p| map.holders.contains_key(p)).count();
+        let held = map.alias_of.range(first..last).flat_map(|(_, o)| o.iter()).filter(|p| map.holders.contains_key(p)).count();
         crate::copystat::add(crate::copystat::C::AliasMarks, held as u64);
     }
     mark_changed(map, prot, first, last, save);
-    for page in others {
-        mark_changed(map, prot, page, page + 1, save);
+    for (_, aliases) in map.alias_of.range(first..last) {
+        for &page in aliases {
+            mark_changed(map, prot, page, page + 1, save);
+        }
     }
 }
 
@@ -4425,10 +4452,11 @@ pub(crate) fn retake(at: usize, len: usize) {
     }
     // Marks only the trackers' own sets, under their own locks.
     let map = map_read();
-    let others: Vec<usize> = map.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
     mark_copies(&map, first, last);
-    for page in others {
-        mark_copies(&map, page, page + 1);
+    for (_, aliases) in map.alias_of.range(first..last) {
+        for &page in aliases {
+            mark_copies(&map, page, page + 1);
+        }
     }
 }
 
@@ -4858,6 +4886,11 @@ fn install() {
         crate::nmt_pages::mode();
         AddVectoredExceptionHandler(1, Some(on_write));
     });
+}
+
+#[cfg(test)]
+pub(crate) fn is_read_only(at: usize) -> bool {
+    read_only(at)
 }
 
 /// Whether `at` is committed memory that is read-only, as our guards make
@@ -6372,6 +6405,22 @@ pub(crate) mod tests {
         assert!(copy.changed(p / PAGE + 1) && texture.changed(p / PAGE + 1), "a title write marks both");
     }
 
+    #[test]
+    fn a_retake_marks_copies_through_an_alias() {
+        let (a, b) = twin_views(1);
+        let left = track_copy(a, PAGE, true).expect("first view is tracked");
+        let right = track_copy(b, PAGE, true).expect("alias view is tracked");
+        let texture = track(b, PAGE, true).expect("alias texture is tracked");
+        assert_eq!(left.take(a, a + PAGE), [(a, a + PAGE)]);
+        assert_eq!(right.take(b, b + PAGE), [(b, b + PAGE)]);
+        assert_eq!(texture.take(b, b + PAGE), [(b, b + PAGE)]);
+        assert!(left.clean() && right.clean() && texture.clean());
+        retake(a, 16);
+        assert!(left.changed(a / PAGE), "the source copy is marked");
+        assert!(right.changed(b / PAGE), "the alias copy is marked");
+        assert!(texture.clean(), "retake leaves texture trackers alone");
+    }
+
     /// A write under way on another mapping of a page keeps the page open
     /// there, so taking the page (or marking it taken) through its tracked
     /// mapping must leave it changed and keep what was saved of it; aliasing
@@ -6770,6 +6819,73 @@ pub(crate) mod tests {
         title_memory_remapped(alias, 3 * PAGE);
         title_memory_remapped(base, 3 * PAGE);
         crate::nmt_copies::tests::set(None);
+        free(alias);
+        free(base);
+    }
+
+    #[test]
+    fn tracked_take_deferred_keeps_heap_page_open_until_take() {
+        let base = pool(2);
+        let heap = track_heap(base, 2 * PAGE, true).expect("heap tracker");
+        assert_eq!(heap.take(base, base + 2 * PAGE), vec![(base, base + 2 * PAGE)]);
+        assert!(read_only(base) && read_only(base + PAGE));
+
+        // Fault page 0; page 1 stays untouched and guarded.
+        // SAFETY: guarded test pool page; fault opens page 0.
+        unsafe { (base as *mut u8).write_volatile(0x11) };
+        assert!(writable(base) && read_only(base + PAGE));
+
+        assert_eq!(heap.take_deferred(base, base + 2 * PAGE), vec![(base, base + PAGE)]);
+        assert!(writable(base) && !heap.clean() && read_only(base + PAGE));
+
+        // Frame-end take re-guards page 0 and clears dirty state.
+        assert_eq!(heap.take(base, base + 2 * PAGE), vec![(base, base + PAGE)]);
+        assert!(read_only(base) && heap.clean());
+
+        drop(heap);
+        free(base);
+    }
+
+    #[test]
+    fn tracked_take_deferred_preserves_shared_copy_aliases_remap_and_hot_open() {
+        struct ResetHotOpen;
+        impl Drop for ResetHotOpen {
+            fn drop(&mut self) {
+                HOT_OPEN.with(|k| k.set(0));
+            }
+        }
+        HOT_OPEN.with(|k| k.set(3));
+        let _hot = ResetHotOpen;
+        let base = pool(2);
+        let alias = pool(1);
+        let heap = track_heap(base, PAGE, true).expect("heap tracker");
+        let copy = track_copy(base, PAGE, true).expect("shared copy tracker");
+        let aliased = track_copy(alias, PAGE, true).expect("aliased copy tracker");
+
+        assert_eq!(heap.take(base, base + PAGE), vec![(base, base + PAGE)]);
+        assert_eq!(copy.take(base, base + PAGE), vec![(base, base + PAGE)]);
+        assert_eq!(aliased.take(alias, alias + PAGE), vec![(alias, alias + PAGE)]);
+        assert!(read_only(base) && read_only(alias));
+
+        title_memory_aliased(alias, &[base]);
+        // Fault `alias` -> marks both `aliased` and shared `heap` / `copy`.
+        // SAFETY: guarded test pool page; fault opens `alias`.
+        unsafe { (alias as *mut u8).write_volatile(0x22) };
+        assert!(!heap.clean() && !copy.clean() && !aliased.clean());
+
+        // `take_deferred` on `heap` must not clear `copy` or `aliased`.
+        assert_eq!(heap.take_deferred(base, base + PAGE), vec![(base, base + PAGE)]);
+        assert!(!copy.clean() && !aliased.clean());
+
+        // Dropping `heap` and remapping while still in `changed.0` must leave no leaked guard state.
+        drop(heap);
+        title_memory_remapped(alias, PAGE);
+        assert_eq!(copy.take(base, base + PAGE), vec![(base, base + PAGE)]);
+        assert!(read_only(base) && copy.clean());
+
+        drop(copy);
+        drop(aliased);
+        title_memory_remapped(base, PAGE);
         free(alias);
         free(base);
     }

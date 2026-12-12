@@ -176,6 +176,10 @@ fn f32_to_half(v: f32) -> u16 {
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
     let man = bits & 0x7f_ffff;
+    if bits & 0x7f80_0000 == 0x7f80_0000 && man != 0 {
+        // Keep NaNs as NaNs even when their payload only occupies low bits.
+        return sign | 0x7e00 | (man >> 13) as u16;
+    }
     if exp >= 31 {
         return sign | 0x7c00; // too large: infinity
     }
@@ -194,15 +198,40 @@ fn f32_to_half(v: f32) -> u16 {
         let m = q + u32::from(r > halfway || (r == halfway && (q & 1) != 0));
         return sign | m as u16;
     }
-    // Rounded to nearest: a carry out of the mantissa is added into the
-    // exponent (`2 - 2^-12` is 2.0); at most it reaches infinity, 0x7c00.
+    // Rounded to nearest, ties to even as the GPU converts: a carry out of
+    // the mantissa is added into the exponent (`2 - 2^-12` is 2.0); at most
+    // it reaches infinity, 0x7c00.
     let half = (exp as u32) << 10;
-    sign | (half + ((man + 0x1000) >> 13)) as u16
+    let (q, r) = (man >> 13, man & 0x1fff);
+    let up = u32::from(r > 0x1000 || (r == 0x1000 && (q & 1) != 0));
+    sign | (half + q + up) as u16
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_conversion_preserves_nan_class() {
+        for bits in [0x7f80_0001, 0x7fc0_0000, 0x7fff_ffff, 0xff80_0001, 0xffc0_0000] {
+            let half = f32_to_half(f32::from_bits(bits));
+            assert_eq!(half & 0x7c00, 0x7c00, "exponent for {bits:#x}");
+            assert_ne!(half & 0x03ff, 0, "NaN became infinity for {bits:#x}");
+            assert_eq!(u32::from(half & 0x8000) << 16, bits & 0x8000_0000);
+        }
+        assert_eq!(f32_to_half(f32::INFINITY), 0x7c00);
+        assert_eq!(f32_to_half(f32::NEG_INFINITY), 0xfc00);
+    }
+
+    #[test]
+    fn rectangle_half_nan_does_not_become_infinity() {
+        let src: Vec<u8> = [0x7e00u16, 0x3c00, 0x3c00].into_iter().flat_map(u16::to_le_bytes).collect();
+        let mut dst = vec![0u8; 12];
+        expand_rects(&src, &mut dst, 2, &[(0, 54)]);
+        let corner = u16::from_le_bytes(dst[10..12].try_into().unwrap());
+        assert_eq!(corner & 0x7c00, 0x7c00);
+        assert_ne!(corner & 0x03ff, 0, "computed NaN became infinity");
+    }
 
     /// A rectangle of float2 positions and RGBA8 colors, given as top
     /// left, bottom left, bottom right: the fourth corner completes the
@@ -264,6 +293,10 @@ mod tests {
         assert_eq!(f32_to_half(2.0 - 2f32.powi(-12)), 0x4000);
         assert_eq!(f32_to_half(0.5 - 2f32.powi(-13)), 0x3800);
         assert_eq!(f32_to_half(65520.0), 0x7c00, "past the largest half");
+        // Halfway between two halves goes to the even one, as in subnormals.
+        assert_eq!(f32_to_half(1.0 + 2f32.powi(-11)), 0x3c00);
+        assert_eq!(f32_to_half(1.0 + 3.0 * 2f32.powi(-11)), 0x3c02);
+        assert_eq!(f32_to_half(-(1.0 + 3.0 * 2f32.powi(-11))), 0xbc02);
         // An R16_FLOAT element at 1.0, 2^-12 and 1.0: the fourth corner is
         // 2 - 2^-12, which rounds to 2.0.
         let src: Vec<u8> = [0x3c00_u16, 0x0c00, 0x3c00]

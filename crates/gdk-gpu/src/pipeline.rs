@@ -57,14 +57,19 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+#[cfg(any(windows, test))]
+pub(crate) mod cadence;
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    #[cfg(windows)]
+    cadence: Option<cadence::Cadence>,
     /// Optional embedded shader name extracted only when `MACBOX_SNAP_DIR` is active.
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub(crate) debug_name: Option<String>,
     #[cfg(windows)]
     full_hash: [u8; 32],
@@ -183,23 +188,17 @@ impl Shader {
     }
 
     fn with_hash(stage: &'static str, bytes: &[u8], digest: blake3::Hash) -> Shader {
+        let hash = digest.to_hex()[..16].to_owned();
         Shader {
             stage,
-            hash: digest.to_hex()[..16].to_owned(),
-            #[cfg(any(windows, test))]
-            debug_name: {
-                #[cfg(windows)]
-                {
-                    if crate::snap::enabled() {
-                        crate::snap::extract_shader_name(bytes)
-                    } else {
-                        None
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    None
-                }
+            #[cfg(windows)]
+            cadence: cadence::for_shader(stage, &hash, bytes),
+            hash,
+            #[cfg(windows)]
+            debug_name: if crate::snap::enabled() {
+                crate::snap::extract_shader_name(bytes)
+            } else {
+                None
             },
             #[cfg(windows)]
             full_hash: *digest.as_bytes(),
@@ -712,6 +711,7 @@ impl Shader {
         Arc::new(Shader {
             stage: self.stage,
             hash: self.hash.clone(),
+            cadence: self.cadence,
             debug_name: self.debug_name.clone(),
             full_hash: self.full_hash,
             size: self.size,
@@ -861,6 +861,19 @@ const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geomet
 fn pipeline<'a>(this: This) -> &'a Pipeline {
     // SAFETY: the title passes one of our pipelines.
     unsafe { &*this.cast::<Pipeline>() }
+}
+
+/// Metal cadence is never applied to a builder or to graphics pipelines.
+#[cfg(windows)]
+pub(crate) fn compute_cadence(this: This) -> Option<cadence::Cadence> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    if p.builder {
+        return None;
+    }
+    p.shaders.iter().find(|shader| shader.stage == "compute")?.cadence
 }
 
 /// List method: logs each pipeline's shaders the first time a list binds

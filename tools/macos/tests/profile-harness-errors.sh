@@ -23,7 +23,10 @@ summary() {
         'macbox_metal: command buffer 44 completed'
 } > "$tmp/run.log"
 
-sh "$root/tools/macos/profile-harness.sh" --analyze "$tmp" > /dev/null
+(
+    cd "$root"
+    CDPATH=. sh tools/macos/profile-harness.sh --analyze "$tmp" > /dev/null
+)
 [ -f "$tmp/report.md" ] || fail "no report.md written"
 
 grep -q '^## 7\. GPU / Memory Errors (5)$' "$tmp/report.md" \

@@ -354,7 +354,10 @@ pub(crate) struct Recording {
     /// Reusable scratch buffers for `arguments_into` (avoiding per-draw/dispatch Vec allocs).
     arg_buf: Vec<u8>,
     stage_args: Vec<(RenderStage, Vec<u8>, ArgFixes)>,
-    colors: Vec<Option<RtvRecord>>,
+    colors: [Option<RtvRecord>; 8],
+    // Only OMSetRenderTargets changes these copied descriptors. Revalidate
+    // the open pass once per bind, rather than rebuilding its key per draw.
+    targets_dirty: bool,
     depth: Option<RtvRecord>,
     viewports: Vec<[f32; 6]>,
     scissors: Vec<[u32; 4]>,
@@ -399,6 +402,10 @@ pub(crate) struct Recording {
     /// Per-resource compute barrier wave planner (`MACBOX_METAL_WAVE_PLAN`, on by default).
     wave_plan: bool,
     wave: ComputeWave,
+    /// `MACBOX_FG_AUTO=1` (`crate::fg_auto`): the open pass's targets, and
+    /// the draws recorded in it.
+    fg_pass: Option<crate::fg_auto::Pass>,
+    fg_draws: u32,
     /// Intra-segment buffer writes not yet made visible by a D3D12 barrier.
     local_shadow_written_all: bool,
     local_shadow_written_uav: bool,
@@ -872,25 +879,29 @@ fn record_with_pins(this: This, f: impl FnOnce(&mut Recording)) {
 /// RAII guard for a `Segment` handed to the Metal submission queue: keeps
 /// `Segment::in_flight > 0` until the GPU completes the submission so
 /// [`release_buried_segment_pins`] never unpins handles in use by the GPU.
-pub(crate) struct SubmittedSegment(Arc<Segment>);
+pub(crate) struct SubmittedSegment {
+    segment: Arc<Segment>,
+    /// Guest frame of this ExecuteCommandLists call, even if waits delay encoding.
+    pub(crate) cadence_frame: u64,
+}
 
 impl SubmittedSegment {
     pub(crate) fn new(segment: Arc<Segment>) -> Self {
         segment.in_flight.fetch_add(1, Ordering::AcqRel);
-        Self(segment)
+        Self { segment, cadence_frame: 0 }
     }
 }
 
 impl Deref for SubmittedSegment {
     type Target = Segment;
     fn deref(&self) -> &Segment {
-        &self.0
+        &self.segment
     }
 }
 
 impl Drop for SubmittedSegment {
     fn drop(&mut self) {
-        self.0.in_flight.fetch_sub(1, Ordering::Release);
+        self.segment.in_flight.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -1038,6 +1049,17 @@ impl Recording {
     fn end_pass(&mut self) {
         if self.pass.take().is_some() {
             self.current.stream.end_pass();
+            if let Some(mut p) = self.fg_pass.take() {
+                p.draws = std::mem::take(&mut self.fg_draws);
+                p.viewport = self.viewports.first().map(|v| [v[0], v[1], v[2], v[3]]);
+                let act = crate::fg_auto::pass_ended(crate::frame::current(), &p);
+                if let Some(s) = act.snap {
+                    self.current.stream.fg_snapshot(s.depth, s.motion, s.size, s.mv_scale, s.camera, s.flags);
+                }
+                if let Some(u) = act.preui {
+                    self.current.stream.fg_preui(u.texture, u.size, u.flags);
+                }
+            }
             self.reset_pass_state();
         }
     }
@@ -1066,6 +1088,9 @@ impl Recording {
         let first = a.slice;
         let layered = c.slice_count > 1 && c.tex.kind != crate::metal::texture::kind::THREE;
         if c.depth {
+            if c.flags & 1 != 0 && crate::fg_auto::enabled() {
+                crate::fg_auto::note_depth_clear(c.tex.handle, c.dval);
+            }
             let has_stencil = format::has_stencil(c.tex.format);
             let emit = |stream: &mut crate::metal::Stream, base: Attachment, layers: u32| {
                 let d = Attachment { load: if c.flags & 1 != 0 { 1 } else { 0 }, ..base };
@@ -1090,22 +1115,19 @@ impl Recording {
         } else {
             a.load = 1;
             if layered && first == 0 {
-                self.flush_compute_wave();
-        self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
+                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
                 self.current.stream.end_pass();
             } else if layered
                 && let Some(v) = c.tex.view((c.view_format, c.tex.kind, 0, c.tex.mips, u32::from(first), c.slice_count, 0))
             {
                 a.texture = v.handle;
                 a.slice = 0;
-                self.flush_compute_wave();
-        self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
+                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
                 self.current.stream.end_pass();
             } else {
                 for s in 0..c.slice_count {
                     a.slice = first + s as u16;
-                    self.flush_compute_wave();
-        self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, 1);
+                    self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, 1);
                     self.current.stream.end_pass();
                 }
             }
@@ -2315,8 +2337,12 @@ impl Recording {
                 })
                 .unwrap_or((0, 0));
         }
+        if !self.targets_dirty && self.pass.as_ref().is_some_and(|p| p.no_target_size == no_target_size) {
+            return true;
+        }
+        self.targets_dirty = false;
         let key = PassKey {
-            colors: std::array::from_fn(|i| self.colors.get(i).copied().flatten().map(|r| r.key())),
+            colors: self.colors.map(|record| record.map(|r| r.key())),
             depth: self.depth.map(|r| r.key()),
             no_target_size,
         };
@@ -2324,27 +2350,30 @@ impl Recording {
             return true;
         }
         self.end_pass();
-        let mut color_meta: Vec<Option<(Attachment, Arc<MetalTexture>, u32, u64)>> = Vec::with_capacity(self.colors.len());
+        let fg_on = crate::fg_auto::enabled();
+        let mut fg_colors = Vec::new();
+        let mut fg_depth = None;
+        let color_count = self.colors.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+        let mut color_meta = [const { None }; 8];
         let mut size = (0, 0);
         let mut layers = u32::MAX;
         let mut back_colors = Vec::new();
-        for record in &self.colors {
-            match record.and_then(|r| attachment(&r, false).map(|x| (r.resource, x))) {
-                Some((res, (a, t, dims, slice_count, view_format))) => {
-                    // What every target holds, as D3D12 renders only
-                    // there (a store past a smaller target faults).
-                    size = smallest(size, dims);
-                    let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
-                    layers = layers.min(eff_layers);
-                    t.written.store(crate::frame::current(), Ordering::Relaxed);
-                    crate::metal::texture::note_target(&t);
-                    if crate::texback::wanted(res) {
-                        back_colors.push(res);
-                    }
-                    color_meta.push(Some((a, t, slice_count, view_format)));
-                }
-                None => color_meta.push(None),
+        for (i, record) in self.colors[..color_count].iter().enumerate() {
+            let Some(record) = record else { continue };
+            let Some((a, t, dims, slice_count, view_format)) = attachment(record, false) else { continue };
+            // A store past the smallest target faults.
+            size = smallest(size, dims);
+            let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
+            layers = layers.min(eff_layers);
+            t.written.store(crate::frame::current(), Ordering::Relaxed);
+            crate::metal::texture::note_target(&t);
+            if fg_on {
+                fg_colors.push(fg_target(&a, &t, dims));
             }
+            if crate::texback::wanted(record.resource) {
+                back_colors.push(record.resource);
+            }
+            color_meta[i] = Some((a, t, slice_count, view_format));
         }
         for res in back_colors {
             self.note_texback(res);
@@ -2361,6 +2390,9 @@ impl Recording {
         }
         let mut depth = depth.map(|(mut a, t, dims, slice_count, view_format, stencil, writes)| {
             size = smallest(size, dims);
+            if fg_on {
+                fg_depth = Some(fg_target(&a, &t, dims));
+            }
             let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
             layers = layers.min(eff_layers);
             if !writes {
@@ -2384,8 +2416,8 @@ impl Recording {
                 layers = 1;
             }
         }
-        let mut colors = Vec::with_capacity(color_meta.len());
-        for entry in color_meta {
+        let mut colors = [(Attachment::default(), [0.0; 4]); 8];
+        for (dst, entry) in colors[..color_count].iter_mut().zip(color_meta) {
             let (a, clear_color) = match entry {
                 Some((mut a, t, slice_count, view_format)) => {
                     let orig_tex = a.texture;
@@ -2398,6 +2430,8 @@ impl Recording {
                             && c.a.slice == orig_slice
                             && c.slice_count == slice_count
                             && slice_count == layers
+                            // A smaller sibling attachment can restrict the render area.
+                            && c.size == size
                     }) {
                         let c = self.pending_clears.remove(pos);
                         a.load = 1;
@@ -2418,7 +2452,7 @@ impl Recording {
                 }
                 None => (Attachment::default(), [0.0; 4]),
             };
-            colors.push((a, clear_color));
+            *dst = (a, clear_color);
         }
         let depth = depth.take().map(|(mut a, t, view_format, stencil)| {
             let orig_tex = a.texture;
@@ -2468,24 +2502,26 @@ impl Recording {
             (d, dval, stencil.then_some((s, sval)))
         });
         // Flush any remaining unmatched pending clears before starting this pass.
-        if !self.pending_clears.is_empty() {
-            let rest = std::mem::take(&mut self.pending_clears);
-            for c in rest {
-                self.emit_clear(c);
-            }
-        }
+        self.flush_pending_clears();
+        let colors = &colors[..color_count];
         if colors.iter().all(|(a, _)| a.texture == 0) && depth.is_none() {
             if no_target_size == (0, 0) {
                 return false;
             }
             size = no_target_size;
-            colors.clear();
             layers = 1;
         }
         self.sync_local_dirty_shadows(true);
         self.flush_compute_wave();
+        // `MACBOX_FG_AUTO=1`: the presented texture as it is before its first
+        // render pass since the last present (after the compute work above).
+        if fg_on
+            && let Some(u) = crate::fg_auto::pass_begins(&fg_colors)
+        {
+            self.current.stream.fg_preui(u.texture, u.size, u.flags);
+        }
         self.current.stream.pass(
-            &colors,
+            colors,
             depth.as_ref().map(|&(d, dval, _)| (d, dval)),
             depth.as_ref().and_then(|&(_, _, s)| s),
             size,
@@ -2494,6 +2530,17 @@ impl Recording {
         );
         self.pass = Some(key);
         self.reset_pass_state();
+        if fg_on {
+            let depth_clear = depth.as_ref().and_then(|&(d, dval, _)| (d.load == 1).then_some(dval));
+            self.fg_pass = Some(crate::fg_auto::Pass {
+                colors: fg_colors,
+                depth: fg_depth,
+                depth_clear,
+                draws: 0,
+                viewport: None,
+            });
+            self.fg_draws = 0;
+        }
         true
     }
 
@@ -2506,6 +2553,18 @@ impl Recording {
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
     fn bind_draw_rects(
+        &mut self,
+        expand: Option<(u32, u32, Option<(u64, bool, i32)>)>,
+    ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
+        let p = self.bind_draw_rects_inner(expand);
+        // `MACBOX_FG_AUTO=1`: every draw of the pass, rectangle lists too.
+        if p.is_some() && self.fg_pass.is_some() {
+            self.fg_draws = self.fg_draws.saturating_add(1);
+        }
+        p
+    }
+
+    fn bind_draw_rects_inner(
         &mut self,
         expand: Option<(u32, u32, Option<(u64, bool, i32)>)>,
     ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
@@ -2739,6 +2798,21 @@ fn view_level_and_slice(words: &[u32; 7], depth: bool) -> (u32, u32) {
 /// Render target and depth views refused for naming a level or slice their
 /// texture has not (a pass with one faults the GPU).
 static OUT_OF_RANGE_VIEWS: AtomicU64 = AtomicU64::new(0);
+
+/// A pass attachment as `crate::fg_auto` sees it.
+fn fg_target(a: &Attachment, t: &MetalTexture, dims: (u32, u32)) -> crate::fg_auto::Target {
+    crate::fg_auto::Target {
+        handle: t.handle,
+        w: dims.0,
+        h: dims.1,
+        fmt: t.format,
+        plain: a.level == 0
+            && a.slice == 0
+            && t.kind == crate::metal::texture::kind::TWO
+            && t.samples <= 1
+            && dims == (t.width, t.height),
+    }
+}
 
 fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTexture>, (u32, u32), u32, u64)> {
     let t = crate::metal::texture::texture(r.resource)?;
@@ -3031,8 +3105,8 @@ extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *co
 }
 
 extern "system" fn targets(this: This, count: u32, handles: *const u64, one_range: i32, depth: *const u64) {
-    let mut colors = Vec::with_capacity(count.min(8) as usize);
-    for i in 0..count.min(8) as usize {
+    let mut colors = [None; 8];
+    for (i, slot) in colors.iter_mut().take(count as usize).enumerate() {
         let handle = if handles.is_null() {
             0
         } else if one_range != 0 {
@@ -3042,11 +3116,12 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
             // SAFETY: the title passes `count` handles.
             unsafe { *handles.add(i) }
         };
-        colors.push(crate::descriptor::rtv_record(handle));
+        *slot = crate::descriptor::rtv_record(handle);
     }
     // SAFETY: a depth handle or null.
     let depth = (!depth.is_null()).then(|| crate::descriptor::dsv_record(unsafe { *depth })).flatten();
     with_state(this, |r| {
+        r.targets_dirty = true;
         r.colors = colors;
         r.depth = depth;
     });
@@ -3645,6 +3720,12 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             r.arg_fixes = arg_fixes;
             return;
         }
+        // Do not elide work with depth-twin state or untracked title writes.
+        let cadence = if !p.writes_title_memory && r.pending_twin_uses.is_empty() {
+            crate::pipeline::compute_cadence(r.pipeline as This)
+        } else {
+            None
+        };
         r.apply_pending_twin_uses();
         if p.reads_typed_buffer {
             r.current.reads_typed_buffer = true;
@@ -3652,6 +3733,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         }
         let hflags = r.prepare_compute_dispatch(p, &[]);
         r.current.stream.dispatch_with_flags(p.handle, p.threads, heaps, &args, groups, hflags);
+        r.current.stream.set_dispatch_cadence(cadence);
         r.current.stream.fix_bytes(&arg_fixes);
         if p.writes_tex_uavs {
             r.discarded.clear();
@@ -4699,6 +4781,12 @@ impl Recording {
                 self.arg_fixes = arg_fixes;
                 return true;
             }
+            // Do not elide work with depth-twin state or untracked title writes.
+            let cadence = if !p.writes_title_memory && self.pending_twin_uses.is_empty() {
+                crate::pipeline::compute_cadence(self.pipeline as This)
+            } else {
+                None
+            };
             self.apply_pending_twin_uses();
             if p.reads_typed_buffer {
                 self.current.reads_typed_buffer = true;
@@ -4722,6 +4810,7 @@ impl Recording {
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect_with_flags(what, at, stride, max, counted, widest, hflags);
             fix_indirect(&mut self.current.stream);
+            self.current.stream.set_dispatch_cadence(cadence);
             self.current.stream.fix_bytes(&arg_fixes);
             if p.writes_tex_uavs {
                 self.discarded.clear();
@@ -4950,11 +5039,35 @@ pub(crate) fn dropped_indirect() -> [u64; INDIRECT_DROPS] {
 /// A copy location's Metal texture, with the level and slice of
 /// subresource `index` and the title's format; none for a stencil plane.
 fn texture_at(resource: This, index: u32) -> Option<(Arc<MetalTexture>, u32, u32, u32)> {
+    let (t, level, slice, format, plane) = texture_plane_at(resource, index)?;
+    (plane == 0).then_some((t, level, slice, format))
+}
+
+/// [`texture_at`] with the plane of subresource `index` (1: the stencil
+/// plane of a depth-stencil format).
+fn texture_plane_at(resource: This, index: u32) -> Option<(Arc<MetalTexture>, u32, u32, u32, u32)> {
     let (_, desc) = crate::resource::texture_memory(resource)?;
     let t = crate::metal::texture::texture(resource)?;
     let (mips, layers) = (t.mips.max(1), if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) });
     let (level, slice, plane) = (index % mips, index / mips % layers, index / mips / layers);
-    (plane == 0).then_some((t, level, slice, desc.format))
+    Some((t, level, slice, desc.format, plane))
+}
+
+/// Whether a footprint copy of `plane` of `t` in footprint format `format`
+/// moves the stencil plane of a combined depth-stencil texture: one byte a
+/// texel, which Metal's blits take with the stencil-from-depth-stencil
+/// option.
+fn stencil_footprint(t: &MetalTexture, plane: u32, footprint_format: u32) -> bool {
+    plane == 1 && format::has_depth(t.format) && format::has_stencil(t.format) && crate::resource::element(footprint_format) == Some((1, 1))
+}
+
+/// Warns, a few times, of a copy of a plane other than the first that is
+/// dropped.
+fn refuse_plane(texture: bool, plane: u32) {
+    static LOG: AtomicU64 = AtomicU64::new(0);
+    if LOG.fetch_add(1, Ordering::Relaxed) < 5 {
+        tracing::warn!(texture, plane, "metal: copy of a depth-stencil plane refused");
+    }
 }
 
 /// A level's size in texels (and depth, for a 3D texture).
@@ -5022,7 +5135,8 @@ impl Recording {
     /// texture (title memory, read as the GPU runs the copy) and a texture
     /// to buffer rows (written into title memory, which the title reads
     /// after its fence). False if it cannot be (counted): depth and stencil
-    /// textures, formats of different texel sizes, regions past a wrap.
+    /// textures (but for a stencil plane to or from buffer rows), formats of
+    /// different texel sizes, regions past a wrap.
     fn copy_region(&mut self, dst: &super::CopyLocation, at: [u32; 3], src: &super::CopyLocation, source_box: Option<[u32; 6]>) -> bool {
         self.copy_region_inner(dst, at, src, source_box, true)
     }
@@ -5042,11 +5156,15 @@ impl Recording {
         let plain = |t: &MetalTexture| !format::has_depth(t.format) && !format::has_stencil(t.format);
         match (src.kind == FOOTPRINT, dst.kind == FOOTPRINT) {
             (false, false) => {
-                let (Some((from, level, slice, from_format)), Some((to, to_level, to_slice, to_format))) =
-                    (texture_at(src.resource, src.footprint.offset as u32), texture_at(dst.resource, dst.footprint.offset as u32))
+                let (Some((from, level, slice, from_format, from_plane)), Some((to, to_level, to_slice, to_format, to_plane))) =
+                    (texture_plane_at(src.resource, src.footprint.offset as u32), texture_plane_at(dst.resource, dst.footprint.offset as u32))
                 else {
                     return false;
                 };
+                if from_plane != 0 || to_plane != 0 {
+                    refuse_plane(true, from_plane.max(to_plane));
+                    return false;
+                }
                 let from_elem = crate::resource::element(from_format);
                 let to_elem = crate::resource::element(to_format);
                 // Block-size-matched uncompressed <-> BC copy (e.g. RGBA32_UINT -> BC3):
@@ -5205,8 +5323,13 @@ impl Recording {
                 true
             }
             (true, false) => {
-                let Some((to, level, slice, _)) = texture_at(dst.resource, dst.footprint.offset as u32) else { return false };
+                let Some((to, level, slice, _, plane)) = texture_plane_at(dst.resource, dst.footprint.offset as u32) else { return false };
                 let f = &src.footprint;
+                let stencil = stencil_footprint(&to, plane, f.format);
+                if plane != 0 && !stencil {
+                    refuse_plane(false, plane);
+                    return false;
+                }
                 let Some((base, _)) = crate::resource::buffer_bytes(src.resource) else { return false };
                 let extent = [f.width, f.height, f.depth];
                 let (origin, size) = region(source_box, extent, extent, at, level_size(&to, level));
@@ -5214,7 +5337,7 @@ impl Recording {
                     return true;
                 }
                 let Some((offset, bytes, pitch, image)) = footprint_span(f, origin, size) else { return false };
-                if !plain(&to) {
+                if !plain(&to) && !stencil {
                     return false;
                 }
                 if level < to.base_mip {
@@ -5225,9 +5348,13 @@ impl Recording {
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
                     self.end_pass();
                     self.fresh_to(&to);
+                    self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.upload(place.handle, place.offset, pitch, image, to.handle, phys_level, slice, at, size);
+                    if stencil {
+                        s.stencil_plane();
+                    }
                     s.fix_place(0, 1, base as u64 + offset, bytes);
                     s.barrier();
                 } else {
@@ -5237,9 +5364,13 @@ impl Recording {
                     };
                     self.end_pass();
                     self.fresh_to(&to);
+                    self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.upload(buf.handle, 0, pitch, image, to.handle, phys_level, slice, at, size);
+                    if stencil {
+                        s.stencil_plane();
+                    }
                     s.barrier();
                     self.current.buffer_uploads.push(BufferUpload {
                         src_va: base as u64 + offset,
@@ -5254,8 +5385,13 @@ impl Recording {
                 true
             }
             (false, true) => {
-                let Some((from, level, slice, _)) = texture_at(src.resource, src.footprint.offset as u32) else { return false };
+                let Some((from, level, slice, _, plane)) = texture_plane_at(src.resource, src.footprint.offset as u32) else { return false };
                 let f = &dst.footprint;
+                let stencil = stencil_footprint(&from, plane, f.format);
+                if plane != 0 && !stencil {
+                    refuse_plane(false, plane);
+                    return false;
+                }
                 let Some((base, _)) = crate::resource::buffer_bytes(dst.resource) else { return false };
                 let whole = level_size(&from, level);
                 let (origin, size) = region(source_box, whole, whole, at, [f.width, f.height, f.depth]);
@@ -5263,7 +5399,7 @@ impl Recording {
                     return true;
                 }
                 let Some((offset, bytes, pitch, image)) = footprint_span(f, at, size) else { return false };
-                if !plain(&from) {
+                if !plain(&from) && !stencil {
                     return false;
                 }
                 if level < from.base_mip {
@@ -5274,9 +5410,13 @@ impl Recording {
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
                     self.end_pass();
                     self.fresh(&from);
+                    self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.download(from.handle, phys_level, slice, origin, size, place.handle, place.offset, pitch, image);
+                    if stencil {
+                        s.stencil_plane();
+                    }
                     s.fix_place(9, 10, base as u64 + offset, bytes);
                     self.current.gpu_writes.push(((base as u64 + offset) as usize, bytes as usize));
                     s.barrier();
@@ -5288,9 +5428,13 @@ impl Recording {
                     };
                     self.end_pass();
                     self.fresh(&from);
+                    self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.download(from.handle, phys_level, slice, origin, size, buf.handle, 0, pitch, image);
+                    if stencil {
+                        s.stencil_plane();
+                    }
                     s.barrier();
                     self.current.buffer_downloads.push(BufferDownload {
                         dst_va: base as u64 + offset,
@@ -5866,7 +6010,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
 mod tests {
     use super::*;
     use super::super::CopyLocation;
-    use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
+    use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, test_texture_flags, texture_memory};
 
     /// Every reason an ExecuteIndirect is dropped has its own slot and text,
     /// and a drop is counted in its reason's slot.
@@ -6038,6 +6182,57 @@ mod tests {
         unsafe { VirtualFree(src as *mut _, 0, MEM_RELEASE) };
         unsafe { VirtualFree(dst as *mut _, 0, MEM_RELEASE) };
         assert_eq!(errors_after, errors_before, "the GPU must finish without errors");
+    }
+
+    /// The stencil plane of a depth-stencil texture (subresource plane 1)
+    /// copies from a footprint of one byte a texel and back unchanged; a
+    /// footprint of another size for it is refused.
+    #[test]
+    fn stencil_plane_copies_to_and_from_a_footprint() {
+        let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
+        let errors_before = m.errors();
+        // D32_FLOAT_S8X24_UINT, depth-stencil.
+        let tex = test_texture_flags(64, 64, 20, 1, 2);
+        let (src, dst) = (test_buffer(1 << 16), test_buffer(1 << 16));
+        let (src_at, src_len) = buffer_bytes(src).expect("buffer memory");
+        let (dst_at, dst_len) = buffer_bytes(dst).expect("buffer memory");
+        crate::metal::memory::wrap(src_at as usize, src_len as usize);
+        crate::metal::memory::wrap(dst_at as usize, dst_len as usize);
+        let pattern = |x: usize, y: usize| (x * 7 + y * 13 + 1) as u8;
+        let pitch = 256usize;
+        let source = unsafe { std::slice::from_raw_parts_mut(src_at, 64 * pitch) };
+        // Rows carry bytes past their 64 texels: a copy of four bytes a
+        // texel (the depth plane's) would move those too.
+        for y in 0..64 {
+            for x in 0..pitch {
+                source[y * pitch + x] = if x < 64 { pattern(x, y) } else { 0xee };
+            }
+        }
+        unsafe { std::slice::from_raw_parts_mut(dst_at, 64 * pitch) }.fill(0x55);
+        // R8_UINT, as GetCopyableFootprints gives the stencil plane.
+        let footprint = PlacedFootprint { offset: 0, format: 62, width: 64, height: 64, depth: 1, row_pitch: pitch as u32 };
+        let mut r = Recording::default();
+        assert!(r.copy_region(&CopyLocation::subresource(tex, 1), [0; 3], &CopyLocation::placed(src, footprint), None));
+        assert!(r.copy_region(&CopyLocation::placed(dst, footprint), [0; 3], &CopyLocation::subresource(tex, 1), None));
+        let wide = PlacedFootprint { format: 28, row_pitch: 256, ..footprint };
+        assert!(!r.copy_region(&CopyLocation::subresource(tex, 1), [0; 3], &CopyLocation::placed(src, wide), None));
+        r.close();
+        for seg in &r.done {
+            let serial = m.submit_words(seg.stream.words()).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        }
+        let got = unsafe { std::slice::from_raw_parts(dst_at, 64 * pitch) }.to_vec();
+        let errors_after = m.errors();
+        drop(r);
+        crate::metal::memory::unwrap(src_at as usize, 0);
+        crate::metal::memory::unwrap(dst_at as usize, 0);
+        crate::object::release_ref(src);
+        crate::object::release_ref(dst);
+        crate::object::release_ref(tex);
+        assert_eq!(errors_after, errors_before, "the GPU must finish without errors");
+        let expect = |x: usize, y: usize| if x < 64 { pattern(x, y) } else { 0x55 };
+        let wrong = (0..64).flat_map(|y| (0..pitch).map(move |x| (x, y))).filter(|&(x, y)| got[y * pitch + x] != expect(x, y)).count();
+        assert_eq!(wrong, 0, "each stencil value must come back, one byte a texel (row 0: {:?})", &got[60..68]);
     }
 
     /// A texture download into a buffer invalidates overlapping shadow views.

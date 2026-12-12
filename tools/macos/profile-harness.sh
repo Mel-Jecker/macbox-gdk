@@ -8,20 +8,16 @@
 #   tools/macos/profile-harness.sh [--duration <sec>] [--out <dir>] [--stats <2|3>] -- <macbox.sh args...>
 set -eu
 
-analyze_profile() {
-python3 - "$1" <<'PYEOF'
-#!/usr/bin/env python3
-"""Analyze a MacBox profiling harness directory and write report.md."""
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." >/dev/null && pwd)"
 
+. "$ROOT/tools/macos/run-log.sh"
+
+analyze_profile() {
+run_log_python "$1" <<'PYEOF'
 import os
-import re
 import statistics
 import sys
 from collections import defaultdict
-
-
-def parse_kv_floats(line):
-    return {m.group(1): float(m.group(2)) for m in re.finditer(r"(\w+)=([0-9]+(?:\.[0-9]+)?)", line)}
 
 
 def mean(xs):
@@ -50,12 +46,10 @@ def parse_run_log(path):
     if not os.path.exists(path):
         return data
 
-    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
     with open(path, "r", errors="replace") as f:
-        for raw in f:
-            line = ansi_re.sub("", raw).strip()
+        for line in log_lines(f):
             if "metal frame summary" in line:
-                kv = parse_kv_floats(line)
+                kv = number_fields(line)
                 if "fps" in kv:
                     data["frame_summaries"].append((kv, line))
                 # gpu_errors= is only ever on the frame summary line.
@@ -83,6 +77,9 @@ def parse_run_log(path):
                         rec[key] = float(m.group(1))
                 if rec:
                     data["gpu_ms"].append(rec)
+            elif "macbox_metal: color_ms/frame" in line and data["gpu_ms"]:
+                for key, value in parse_kv_floats(line).items():
+                    data["gpu_ms"][-1]["color_" + key] = value
             elif "macbox_metal: stats/frame" in line:
                 rec = {}
                 for key, pat in [
@@ -105,6 +102,7 @@ def parse_run_log(path):
                     ("clruav", r"clruav=([0-9.]+)"),
                     ("rpipe", r"rpipe=([0-9.]+)"),
                     ("rmerge", r"rmerge=([0-9.]+)"),
+                    ("cfold", r"cfold=([0-9.]+)"),
                     ("res_commits", r"res_commit=([0-9.]+)\("),
                     ("res_commit_ms", r"res_commit=[0-9.]+\(([0-9.]+)ms\)"),
                     ("enc_cpu_ms", r"enc_cpu=([0-9.]+)ms"),
@@ -274,6 +272,12 @@ def main():
             v = mean([x.get(key, 0) for x in g_ss])
             pct = (v / enc_sum * 100.0) if enc_sum > 0 else 0.0
             lines.append(f"| {label} | {fmt(v)} | {fmt(pct, 1)}% |")
+        classes = ("indirect", "mesh", "direct", "other")
+        tagged = [x for x in g_ss if all("color_" + c in x for c in classes)]
+        if tagged:
+            lines.append("")
+            lines.append("Color encoder time by draw type in ms/frame. Mixed passes count once under the first applicable type.")
+            lines.append(" | ".join(f"{c} `{fmt(mean([x['color_' + c] for x in tagged]))}`" for c in classes))
     else:
         lines.append("- No `gpu_ms/frame` lines captured.")
     lines.append("")
@@ -306,7 +310,7 @@ def main():
         lines.append(f"- **Command buffers/frame:** `{fmt(sm('cbs'), 1)}` | **Encoders:** compute `{fmt(sm('enc_c'), 1)}`, render `{fmt(sm('enc_r'), 1)}`, blit `{fmt(sm('enc_b'), 1)}`")
         lines.append(f"- **Calls/frame:** dispatches `{fmt(sm('disp'), 1)}`, draws `{fmt(sm('draw'), 1)}`, mesh `{fmt(sm('mesh'), 1)}`, ind_c `{fmt(sm('ind_cb'), 1)}/{fmt(sm('ind_cc'), 1)}`")
         lines.append(f"- **Barriers/frame:** compute `{fmt(sm('bar_c'), 1)}` (imp `{fmt(sm('bar_imp'), 1)}`, narrow `{fmt(sm('bar_narrow'), 1)}`, res `{fmt(sm('bar_res'), 1)}`, skip `{fmt(sm('bar_skip'), 1)}`), render `{fmt(sm('bar_r'), 1)}`")
-        lines.append(f"- **Aux/frame:** sync_depth `{fmt(sm('sdepth'), 1)}`, clear_uav `{fmt(sm('clruav'), 1)}`, rpipe `{fmt(sm('rpipe'), 1)}`, rmerge `{fmt(sm('rmerge'), 1)}`")
+        lines.append(f"- **Aux/frame:** sync_depth `{fmt(sm('sdepth'), 1)}`, clear_uav `{fmt(sm('clruav'), 1)}`, rpipe `{fmt(sm('rpipe'), 1)}`, rmerge `{fmt(sm('rmerge'), 1)}`, color clears folded `{fmt(sm('cfold'), 1)}`")
         lines.append(f"- **Encode CPU:** `{fmt(sm('enc_cpu_ms'))} ms` | **GPU Gap:** `{fmt(sm('gpu_gap_ms'))} ms` (max `{fmt(max(x.get('gpu_gap_max', 0) for x in s_ss))} ms`) | **Residency commits:** `{fmt(sm('res_commits'))}` (`{fmt(sm('res_commit_ms'))} ms`)")
         lines.append(f"- **Metal Residency (last window):** `{int(s_ss[-1].get('res_allocs', 0))}` allocs, `{fmt(s_ss[-1].get('res_gib', 0))} GiB` resident, device `{fmt(s_ss[-1].get('dev_gib', 0))} GiB`")
     lines.append("")
@@ -371,7 +375,6 @@ if [ "${1:-}" = "--analyze" ] && [ -n "${2:-}" ]; then
     exit 0
 fi
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DURATION=0
 OUT=""
 STATS_LEVEL=3
@@ -469,7 +472,9 @@ trap cleanup EXIT INT TERM
                 ps -o pid,pcpu,pmem,rss,vsz,etime -p "$GDK_PID" 2>/dev/null || true
             fi
             vm_stat 2>/dev/null || true
-            iostat -d -c 2 1 2>/dev/null | tail -n 3 || true
+            # A positional interval overrides -c on macOS and leaves iostat
+            # running forever, preventing all subsequent footprint samples.
+            iostat -d -c 2 -w 1 2>/dev/null | tail -n 3 || true
         } >> "$OUT/vmstat.log"
         if [ -n "$GDK_PID" ]; then
             {

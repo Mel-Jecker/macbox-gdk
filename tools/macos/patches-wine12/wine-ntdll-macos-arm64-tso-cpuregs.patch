@@ -1,0 +1,181 @@
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1836,8 +1836,29 @@
+         return dyld_info.all_image_info_addr;
+ #endif
+     return 0;
++}
++
++#if defined(__APPLE__) && defined(__aarch64__)
++typedef kern_return_t (*thread_set_x86_64_compat_fn)( uint32_t enable );
++static thread_set_x86_64_compat_fn p_thread_set_x86_64_compat;
++static int hardware_tso_enabled;
++
++static void init_hardware_tso(void)
++{
++    const char *env = getenv( "HADRON_HARDWARE_TSO" );
++    if (env && strcmp( env, "1" )) return;
++    p_thread_set_x86_64_compat = dlsym( RTLD_DEFAULT, "thread_set_x86_64_compat" );
++    if (p_thread_set_x86_64_compat) hardware_tso_enabled = 1;
+ }
+ 
++void enable_hardware_tso(void)
++{
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++    pthread_once( &once, init_hardware_tso );
++    if (hardware_tso_enabled) p_thread_set_x86_64_compat( 1 );
++}
++#endif
++
+ /***********************************************************************
+  *           start_main_thread
+  */
+@@ -1847,6 +1868,9 @@
+ 
+     server_init_process( data );
+     msync_init();
++#if defined(__APPLE__) && defined(__aarch64__)
++    enable_hardware_tso();
++#endif
+     virtual_map_user_shared_data();
+     init_cpu_info();
+     init_files();
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1867,6 +1867,9 @@
+     int reply_pipe;
+     TEB64 *teb64 = get_teb64( data->teb );
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++    enable_hardware_tso();
++#endif
+     data->pthread_id = pthread_self();
+     pthread_setspecific( thread_data_key, data );
+ 
+diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -2120,7 +2120,108 @@
+ #undef STR
+     return regidx;
+ }
++
++#elif defined(__APPLE__)
++
++static DWORD get_core_id_regs_arm64( struct smbios_wine_id_reg_value_arm64 *regs,
++                                     WORD logical_thread_id )
++{
++    ULONG64 pfr0 = 0, pfr1 = 0, isar0 = 0, isar1 = 0, isar2 = 0;
++    ULONG64 mmfr0 = 0, mmfr1 = 0, mmfr2 = 0, ctr = 0;
++    ULONG64 cacheline = 0, dminline = 4;
++    size_t size = sizeof(cacheline);
++    DWORD regidx = 0;
++
++    /* MIDR_EL1: Apple implementer 0x61 */
++    regs[regidx++] = (struct smbios_wine_id_reg_value_arm64){ 0x4000, cpu_id ? (ULONG64)cpu_id : 0x610f0000ULL };
++
++    /* ID_AA64PFR0_EL1 */
++    pfr0 |= 1ULL << 0;  /* EL0: AArch64 */
++    pfr0 |= 1ULL << 4;  /* EL1: AArch64 */
++    if (has_feature( "FEAT_FP16" ))
++    {
++        pfr0 |= 1ULL << 16; /* FP: FP16 */
++        pfr0 |= 1ULL << 20; /* AdvSIMD: FP16 */
++    }
++    if (has_feature( "FEAT_DIT" ))  pfr0 |= 1ULL << 48;
++    if (has_feature( "FEAT_CSV2" )) pfr0 |= 1ULL << 56;
++    if (has_feature( "FEAT_CSV3" )) pfr0 |= 1ULL << 60;
++    regs[regidx++] = (struct smbios_wine_id_reg_value_arm64){ 0x4020, pfr0 };
+ 
++    /* ID_AA64PFR1_EL1 */
++    if (has_feature( "FEAT_BTI" ))  pfr1 |= 1ULL << 0;
++    if (has_feature( "FEAT_SSBS" )) pfr1 |= 1ULL << 4;
++    if (has_feature( "FEAT_SME2" ))      pfr1 |= 2ULL << 24;
++    else if (has_feature( "FEAT_SME" ))  pfr1 |= 1ULL << 24;
++    regs[regidx++] = (struct smbios_wine_id_reg_value_arm64){ 0x4021, pfr1 };
++
++    /* ID_AA64ISAR0_EL1 */
++    if (has_feature( "FEAT_PMULL" ))      isar0 |= 2ULL << 4;
++    else if (has_feature( "FEAT_AES" ))   isar0 |= 1ULL << 4;
++    if (has_feature( "FEAT_SHA1" ))       isar0 |= 1ULL << 8;
++    if (has_feature( "FEAT_SHA512" ))     isar0 |= 2ULL << 12;
++    else if (has_feature( "FEAT_SHA256" )) isar0 |= 1ULL << 12;
++    if (has_feature( "FEAT_CRC32" ))      isar0 |= 1ULL << 16;
++    if (has_feature( "FEAT_LSE128" ))     isar0 |= 3ULL << 20;
++    else if (has_feature( "FEAT_LSE" ))   isar0 |= 2ULL << 20;
++    if (has_feature( "FEAT_RDM" ))        isar0 |= 1ULL << 28;
++    if (has_feature( "FEAT_SHA3" ))       isar0 |= 1ULL << 32;
++    if (has_feature( "FEAT_DotProd" ))    isar0 |= 1ULL << 44;
++    if (has_feature( "FEAT_FHM" ))        isar0 |= 1ULL << 48;
++    if (has_feature( "FEAT_FlagM2" ))     isar0 |= 2ULL << 52;
++    else if (has_feature( "FEAT_FlagM" )) isar0 |= 1ULL << 52;
++    if (has_feature( "FEAT_RNG" ))        isar0 |= 1ULL << 60;
++    regs[regidx++] = (struct smbios_wine_id_reg_value_arm64){ 0x4030, isar0 };
++
++    /* ID_AA64ISAR1_EL1 */
++    if (has_feature( "FEAT_DPB2" ))       isar1 |= 2ULL << 0;
++    else if (has_feature( "FEAT_DPB" ))   isar1 |= 1ULL << 0;
++    if (has_feature( "FEAT_JSCVT" ))      isar1 |= 1ULL << 12;
++    if (has_feature( "FEAT_FCMA" ))       isar1 |= 1ULL << 16;
++    if (has_feature( "FEAT_LRCPC3" ))      isar1 |= 3ULL << 20;
++    else if (has_feature( "FEAT_LRCPC2" )) isar1 |= 2ULL << 20;
++    else if (has_feature( "FEAT_LRCPC" ))  isar1 |= 1ULL << 20;
++    if (has_feature( "FEAT_FRINTTS" ))    isar1 |= 1ULL << 32;
++    if (has_feature( "FEAT_SB" ))         isar1 |= 1ULL << 36;
++    if (has_feature( "FEAT_SPECRES2" ))     isar1 |= 2ULL << 40;
++    else if (has_feature( "FEAT_SPECRES" )) isar1 |= 1ULL << 40;
++    if (has_feature( "FEAT_EBF16" ))      isar1 |= 2ULL << 44;
++    else if (has_feature( "FEAT_BF16" ))  isar1 |= 1ULL << 44;
++    if (has_feature( "FEAT_I8MM" ))       isar1 |= 1ULL << 52;
++    regs[regidx++] = (struct smbios_wine_id_reg_value_arm64){ 0x4031, isar1 };
++
++    /* ID_AA64ISAR2_EL1 */
++    if (has_feature( "FEAT_WFxT" ))  isar2 |= 2ULL << 0;
++    if (has_feature( "FEAT_RPRES" )) isar2 |= 1ULL << 4;
++    if (has_feature( "FEAT_MOPS" ))  isar2 |= 1ULL << 16;
++    if (has_feature( "FEAT_HBC" ))   isar2 |= 1ULL << 20;
++    if (has_feature( "FEAT_CSSC" ))  isar2 |= 1ULL << 52;
++    regs[regidx++] = (struct smbios_wine_id_reg_value_arm64){ 0x4032, isar2 };
++
++    /* ID_AA64MMFR0_EL1 */
++    if (has_feature( "FEAT_ECV" ))   mmfr0 |= 2ULL << 60;
++    regs[regidx++] = (struct smbios_wine_id_reg_value_arm64){ 0x4038, mmfr0 };
++
++    /* ID_AA64MMFR1_EL1 */
++    if (has_feature( "FEAT_AFP" ))   mmfr1 |= 1ULL << 44;
++    regs[regidx++] = (struct smbios_wine_id_reg_value_arm64){ 0x4039, mmfr1 };
++
++    /* ID_AA64MMFR2_EL1 */
++    if (has_feature( "FEAT_LSE2" ))  mmfr2 |= 1ULL << 32;
++    regs[regidx++] = (struct smbios_wine_id_reg_value_arm64){ 0x403a, mmfr2 };
++
++    /* CTR_EL0: mrs ctr_el0 traps SIGILL in EL0 on macOS, so synthesize from hw.cachelinesize. */
++    if (!sysctlbyname( "hw.cachelinesize", &cacheline, &size, NULL, 0 ) && cacheline >= 4)
++    {
++        dminline = 0;
++        while ((4ULL << dminline) < cacheline && dminline < 15) dminline++;
++    }
++    ctr = (dminline << 16) | 4ULL; /* DminLine [19:16], IminLine [3:0] */
++    regs[regidx++] = (struct smbios_wine_id_reg_value_arm64){ 0x5801, ctr };
++
++    return regidx;
++}
++
+ #else
+ 
+ static DWORD get_core_id_regs_arm64( struct smbios_wine_id_reg_value_arm64 *regs,
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -237,6 +237,9 @@
+ 
+ extern void init_environment(void);
+ extern void init_startup_info(void);
++#if defined(__APPLE__) && defined(__aarch64__)
++extern void enable_hardware_tso(void);
++#endif
+ extern void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_flags,
+                                   const RTL_USER_PROCESS_PARAMETERS *params,
+                                   const struct pe_image_info *pe_info, DWORD *info_size );

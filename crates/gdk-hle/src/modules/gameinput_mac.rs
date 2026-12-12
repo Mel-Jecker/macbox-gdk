@@ -64,7 +64,8 @@
 //! rest that long after its last packet reads at rest until a reading moves.
 //! A trigger really held that long reads released until the pad changes.
 //!
-//! `MACBOX_PAD_RUMBLE=0`: the title's rumble is not sent to XInput. On the
+//! `MACBOX_PAD_RUMBLE`: unset (default) sends rumble to the native controller
+//! or XInput. `0` or `off` disables both. On the
 //! SDL path (read in SDL 2.32.10) a rumble report goes out on SDL's rumble
 //! thread holding the pad's device lock (`SDL_hidapi_rumble.c`), and SDL's
 //! update skips a pad whose lock is taken (`SDL_hidapijoystick.c:1347`): a
@@ -692,7 +693,7 @@ pub(super) fn rumble_dropped() -> bool {
         let dropped = rumble_off(std::env::var("MACBOX_PAD_RUMBLE").ok().as_deref());
         if dropped {
             tracing::info!(
-                "pad rumble: the title's rumble is not sent to XInput (MACBOX_PAD_RUMBLE=0)"
+                "pad rumble: disabled by MACBOX_PAD_RUMBLE"
             );
         }
         dropped

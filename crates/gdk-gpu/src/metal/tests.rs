@@ -11,6 +11,7 @@ use super::*;
 
 #[cfg(macbox_dxc_metal)]
 mod gpu_produced_indirect;
+mod heap_defer_tests;
 
 fn bridge(test: &str) -> Option<&'static Metal> {
     let m = metal();
@@ -18,6 +19,24 @@ fn bridge(test: &str) -> Option<&'static Metal> {
         println!("SKIPPED {test}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
     }
     m
+}
+
+#[test]
+fn native_rumble_boost_preserves_silence_and_caps_full_strength() {
+    assert_eq!(native_rumble_speed(0), 0);
+    assert_eq!(native_rumble_speed(16_384), 20_480);
+    assert_eq!(native_rumble_speed(60_000), u64::from(u16::MAX));
+    assert_eq!(native_rumble_speed(u16::MAX), u64::from(u16::MAX));
+}
+
+#[test]
+fn native_rumble_leaves_unpolled_and_invalid_slots_to_the_caller() {
+    let Some(m) = bridge("native_rumble_leaves_unpolled_and_invalid_slots_to_the_caller") else {
+        return;
+    };
+    // A plugged-in device cannot take this slot until the native backend polls it.
+    assert!(!m.rumble_gamepad(0, u16::MAX, 1));
+    assert!(!m.rumble_gamepad(usize::MAX, u16::MAX, 1));
 }
 
 /// Committed memory of our own, 64 KiB aligned as title memory is.
@@ -105,6 +124,48 @@ kernel void main_cs(device const Inputs &inputs [[buffer(0)]], device uint &out 
     assert_eq!(m.errors(), errors);
     assert_eq!(output.words()[0], 67890);
     for handle in [src.handle, dst.handle, view.handle, buf.handle, pipeline.handle] {
+        m.release(handle);
+    }
+}
+
+/// A shader can read a mip view by resource ID even when its parent is in a private heap.
+/// Run with MTL_SHADER_VALIDATION=1 and MACBOX_METAL_RESIDENCY_DETACH=0 to check residency.
+#[test]
+fn indirectly_bound_mip_view_reads_the_selected_level() {
+    let Some(m) = bridge("indirectly_bound_mip_view_reads_the_selected_level") else { return };
+    const R32_UINT: u64 = 53;
+    let texture = m.texture(TextureArgs {
+        kind: 2, format: R32_UINT, width: 8, height: 8, levels: 2, usage: 1, storage: 2, ..Default::default()
+    }).expect("private mipmapped texture");
+    let view = m.texture_view(ViewArgs {
+        texture: texture.handle, format: R32_UINT, kind: 2, level: 1, levels: 1, slices: 1, ..Default::default()
+    }).expect("mip view");
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Inputs { texture2d<uint, access::read> mip; };
+kernel void main_cs(device const Inputs &inputs [[buffer(0)]], device uint &out [[buffer(1)]]) {
+    out = inputs.mip.read(uint2(0)).x;
+}
+"#;
+    let pipeline = m.compute_pipeline_msl(source, [1, 1, 1]).expect("read mip view");
+    let input = Memory::new(1 << 16);
+    let output = Memory::new(1 << 16);
+    input.bytes()[..8].copy_from_slice(&view.resource_id.to_le_bytes());
+    let upload_offset = 256;
+    input.words()[upload_offset / 4] = 12345;
+    let src = m.wrap(input.at, input.len).expect("input buffer");
+    let dst = m.wrap(output.at, output.len).expect("output buffer");
+    let errors = m.errors();
+    let mut stream = Stream::default();
+    stream.upload(src.handle, upload_offset as u64, 256, 1024, texture.handle, 1, 0, [0; 3], [4, 4, 1]);
+    stream.barrier();
+    stream.dispatch(pipeline.handle, pipeline.threads, (src.handle, dst.handle), &[], [1, 1, 1]);
+    let serial = m.submit(&mut stream).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), errors);
+    assert_eq!(output.words()[0], 12345);
+    for handle in [src.handle, dst.handle, view.handle, texture.handle, pipeline.handle] {
         m.release(handle);
     }
 }
@@ -701,6 +762,45 @@ fn mesh_records_with_no_y_or_z_groups_are_charged_their_x_groups() {
     m.texture_region(target.handle, false, (1, 1), pixel_bytes.as_mut_ptr(), 16);
     let ran = f32::from_le_bytes(pixel_bytes[..4].try_into().unwrap());
     assert_eq!(ran, (16 * 65_535) as f32, "the groups that ran");
+
+    // Reuse the same submission storage across dense, sparse and empty
+    // ranges. The second batch inherits a different fragment constant.
+    // Include a tail after two SIMD tiles and a single-record draw between
+    // the two batches, so a stale count or binding changes the pixel.
+    const SLOTS: u32 = 77;
+    let twice: Vec<u8> = [2.0f32; 4].iter().flat_map(|c| c.to_le_bytes()).collect();
+    for count in [77u32, 0, 33, 65, 1, 76] {
+        let words = memory.words();
+        let mut expected = 0;
+        for i in 0..SLOTS as usize {
+            let groups = if i % 3 == 1 { 0 } else { (i % 5 + 1) as u32 };
+            words[i * 3..i * 3 + 3].copy_from_slice(&[groups, 1, 1]);
+            if i < count as usize {
+                expected += groups;
+            }
+        }
+        words[256] = count;
+        let mut s = Stream::default();
+        let a = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+        s.pass(&[(a, [0.0; 4])], None, None, (1, 1), 1, 1);
+        s.render_pipeline(pipeline.handle, 0);
+        s.raster(0, 0, 0, [0.0; 3], 0);
+        s.viewports(&[[0.0, 0.0, 1.0, 1.0, 0.0, 1.0]]);
+        s.scissors(&[[0, 0, 1, 1]]);
+        let mesh = || stream::Indirect::Mesh { threads: pipeline.threads };
+        s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+        s.indirect(mesh(), (w.handle, 0), 12, SLOTS, Some((w.handle, 1024)), 1 << 20);
+        s.indirect(mesh(), (w.handle, 0), 12, 1, Some((w.handle, 1024)), 1 << 20);
+        s.args(stream::RenderStage::Fragment, (0, 0), &twice);
+        s.indirect(mesh(), (w.handle, 0), 12, SLOTS, Some((w.handle, 1024)), 1 << 20);
+        s.end_pass();
+        let serial = m.submit(&mut s).expect("submit sparse mesh batches");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), 0);
+        m.texture_region(target.handle, false, (1, 1), pixel_bytes.as_mut_ptr(), 16);
+        let ran = f32::from_le_bytes(pixel_bytes[..4].try_into().unwrap());
+        assert_eq!(ran, (3 * expected + u32::from(count > 0)) as f32, "mesh groups with count {count}");
+    }
     for h in [target.handle, pipeline.handle, w.handle] {
         m.release(h);
     }
@@ -957,6 +1057,194 @@ fn indirect_rectangle_lists_expand_every_record() {
 }
 
 #[cfg(macbox_dxc_metal)]
+const DRAW_COLOUR_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-colour-vs.dxil"));
+#[cfg(macbox_dxc_metal)]
+const DRAW_COLOUR_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-colour-ps.dxil"));
+
+#[cfg(macbox_dxc_metal)]
+const DRAW_COUNT_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-count-vs.dxil"));
+
+/// The GPU's indirect rectangle expansion against the CPU's
+/// (`primitive::expand_rects`, the reference for direct draws): 16
+/// rectangles in two records, the right angle at each corner in turn and
+/// both windings, with a float2 position, a colour in each element kind
+/// the kernel converts (f16, unorm and snorm of 16 and 8 bits, the most
+/// negative snorms, colours that leave the normalized range at the fourth
+/// corner) and an integer it does not (the fourth corner keeps `va`'s). Each is drawn once
+/// expanded on the GPU, plain and through reversed 16-bit indices, and once
+/// as the triangles the CPU expands from the same corners; the colour is
+/// interpolated into a 32-bit float target, which must match bit for bit
+/// (an f16 fourth corner exactly between two halves rounds to the even one
+/// on both).
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn indirect_rectangle_expansion_matches_the_cpu_reference() {
+    use gdk_shader::emit::root::{RootLayout, Visibility, with_root_signature};
+    let name = "indirect_rectangle_expansion_matches_the_cpu_reference";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout { params: Vec::new(), samplers: Vec::new(), flags: RootLayout::flags_for(false) };
+    let vertex = with_root_signature(DRAW_COLOUR_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_COLOUR_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA32_FLOAT: u64 = 125;
+    const R32G32_FLOAT: u32 = 16;
+    const TRIANGLE: u64 = 3;
+    const STRIDE: usize = 20;
+    const R32_UINT: u32 = 42;
+    const RECTS: usize = 16;
+    const SIZE: usize = 64;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA32_FLOAT;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let mut seed = 0x2545_f491_u32;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    // Rectangle r fills the 12x12 pixels at the centre of cell (r % 4, r / 4).
+    let mut corners = vec![[0.0f32; 2]; RECTS * 3];
+    for r in 0..RECTS {
+        let at = |dx: usize, dy: usize| {
+            let px = [(r % 4 * 16 + 2 + dx) as f32, (r / 4 * 16 + 2 + dy) as f32];
+            px.map(|p| p / 32.0 - 1.0)
+        };
+        let (along_x, along_y) = (at(12, 0), at(0, 12));
+        let mut three = if r % 2 == 0 { [at(0, 0), along_x, along_y] } else { [at(0, 0), along_y, along_x] };
+        three.rotate_right(r % 3);
+        corners[r * 3..r * 3 + 3].copy_from_slice(&three);
+    }
+    // DXGI format, bytes per colour.
+    let kinds: [(u32, usize); 5] = [(10, 8), (11, 8), (13, 8), (28, 4), (31, 4)];
+    let mut wrong = Vec::new();
+    for (format, bytes) in kinds {
+        let mut position = VertexInput { format: 29, ..Default::default() };
+        position.name[..9].copy_from_slice(b"position0");
+        let mut colour = VertexInput { format: format::vertex(format).expect("a vertex format"), offset: 8, ..Default::default() };
+        colour.name[..7].copy_from_slice(b"colour0");
+        let mut id = VertexInput { format: format::vertex(R32_UINT).expect("a vertex format"), offset: 16, ..Default::default() };
+        id.name[..3].copy_from_slice(b"id0");
+        let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[position, colour, id]) {
+            Ok(p) => p,
+            Err(e) if e.contains("MACBOX_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return;
+            }
+            Err(e) => panic!("pipeline: {e}"),
+        };
+        let mut corner_bytes = vec![0u8; RECTS * 3 * STRIDE];
+        for (v, xy) in corner_bytes.chunks_mut(STRIDE).zip(&corners) {
+            v[..4].copy_from_slice(&xy[0].to_le_bytes());
+            v[4..8].copy_from_slice(&xy[1].to_le_bytes());
+            for c in v[8..8 + bytes].chunks_mut(if format == 10 { 2 } else { 1 }) {
+                if format == 10 {
+                    // Halves from 1/8 to 4, either sign: no infinities or NaNs.
+                    let r = random();
+                    let half = (r & 0x8000) as u16 | ((12 + (r >> 16) % 5) as u16) << 10 | (r & 0x3ff) as u16;
+                    c.copy_from_slice(&half.to_le_bytes());
+                } else {
+                    c[0] = random() as u8;
+                }
+            }
+            v[16..20].copy_from_slice(&(random() % 256).to_le_bytes());
+        }
+        // The most negative snorm, which reads as -1 like the one above it.
+        for v in corner_bytes.chunks_mut(STRIDE * 4) {
+            v[8..10].copy_from_slice(if bytes == 8 { &[0x00, 0x80] } else { &[0x80, 0x80] });
+        }
+        let (n, code) = crate::primitive::rect_element_spec(format).expect("a rectangle element");
+        let (pn, pcode) = crate::primitive::rect_element_spec(R32G32_FLOAT).expect("a rectangle element");
+        let elements = [u64::from(pcode) << 32 | u64::from(pn) << 40, 8 | u64::from(code) << 32 | u64::from(n) << 40];
+        let memory = Memory::new(1 << 16);
+        let bytes_at = memory.bytes();
+        bytes_at[..corner_bytes.len()].copy_from_slice(&corner_bytes);
+        // Indices 0x2000: the corners backwards, rectangle by rectangle and within each.
+        let count = RECTS * 3;
+        for i in 0..count {
+            bytes_at[0x2000 + i * 2..0x2002 + i * 2].copy_from_slice(&((count - 1 - i) as u16).to_le_bytes());
+        }
+        let mut put = |at: usize, words: &[u32]| {
+            for (i, v) in words.iter().enumerate() {
+                bytes_at[at + i * 4..at + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        let half = (count / 2) as u32;
+        put(0x3000, &[half, 1, 0, 0, half, 1, half, 0]);
+        put(0x3100, &[half, 1, 0, 0, 0, half, 1, half, 0, 0]);
+        let w = m.wrap(memory.at, memory.len).expect("wrap");
+        let draw = |s: &mut Stream| {
+            let target = m
+                .texture(TextureArgs { kind: 2, format: RGBA32_FLOAT, width: SIZE as u64, height: SIZE as u64, usage: 1 | 4, storage: 0, ..Default::default() })
+                .expect("target");
+            let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (SIZE as u32, SIZE as u32), 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, SIZE as f32, SIZE as f32, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, SIZE as u32, SIZE as u32]]);
+            target
+        };
+        let finish = |mut s: Stream, target: Object| {
+            s.end_pass();
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            let mut pixels = vec![0u8; SIZE * SIZE * 16];
+            m.texture_region(target.handle, false, (SIZE as u32, SIZE as u32), pixels.as_mut_ptr(), SIZE * 16);
+            m.release(target.handle);
+            pixels
+        };
+        for indexed in [false, true] {
+            // The CPU's: the corners as the draw fetches them, expanded at 0x4000.
+            let mut gathered = corner_bytes.clone();
+            if indexed {
+                for (i, v) in gathered.chunks_mut(STRIDE).enumerate() {
+                    let from = (count - 1 - i) * STRIDE;
+                    v.copy_from_slice(&corner_bytes[from..from + STRIDE]);
+                }
+            }
+            let expanded = &mut memory.bytes()[0x4000..0x4000 + RECTS * 6 * STRIDE];
+            let elements_cpu = [(0, R32G32_FLOAT), (8, format), (16, R32_UINT)];
+            crate::primitive::expand_rects(&gathered, expanded, STRIDE, &elements_cpu);
+            let mut s = Stream::default();
+            let target = draw(&mut s);
+            s.vertex_buffers(&[(0, w.handle, 0x4000, STRIDE as u32)]);
+            s.draw(TRIANGLE, 0, (RECTS * 6) as u32, 1, 0);
+            let want = finish(s, target);
+            let mut s = Stream::default();
+            let target = draw(&mut s);
+            s.vertex_buffers(&[(0, w.handle, 0, STRIDE as u32)]);
+            let index = indexed.then_some((w.handle, 0x2000, false));
+            s.expand_rects_indirect(0, w.handle, 0, STRIDE as u32, count as u32, (RECTS / 2) as u32, 2, index, &elements);
+            if indexed {
+                let what = stream::Indirect::Indexed { primitive: TRIANGLE, wide: false, index: (w.handle, 0x2000) };
+                s.indirect(what, (w.handle, 0x3100), 20, 2, None, 1 << 20);
+            } else {
+                s.indirect(stream::Indirect::Draw { primitive: TRIANGLE }, (w.handle, 0x3000), 16, 2, None, 1 << 20);
+            }
+            let got = finish(s, target);
+            let covered = want.chunks(16).filter(|p| p.iter().any(|&b| b != 0)).count();
+            assert!(covered >= RECTS * 12 * 12, "format {format}: the CPU's rectangles cover only {covered} pixels");
+            let differ: Vec<usize> = (0..SIZE * SIZE).filter(|&i| want[i * 16..i * 16 + 16] != got[i * 16..i * 16 + 16]).collect();
+            if let Some(&first) = differ.first() {
+                let texel = |p: &[u8]| -> Vec<f32> { p[first * 16..first * 16 + 16].chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
+                wrong.push(format!(
+                    "format {format}, indexed {indexed}: {} pixels differ, the first ({}, {}) {:?} instead of {:?}",
+                    differ.len(),
+                    first % SIZE,
+                    first / SIZE,
+                    texel(&got),
+                    texel(&want)
+                ));
+            }
+        }
+        m.release(w.handle);
+        m.release(pipeline.handle);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(macbox_dxc_metal)]
 const DRAW_RECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-rect.dxil"));
 
 /// Rectangle lists as the backend draws them: draw-test.hlsl's vs_rect with
@@ -1001,10 +1289,14 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
     for (i, v) in memory.bytes().chunks_mut(2).take(24).enumerate() {
         v.copy_from_slice(&(24 + i as u16).to_le_bytes());
     }
+    // Empty first record, then a real draw. The second record must
+    // advance the argument offset for both object and mesh stages.
+    memory.words()[16..26].copy_from_slice(&[0, 0, 0, 0, 0, 24, 1, 0, 0, 0]);
+    memory.words()[32..40].copy_from_slice(&[0, 0, 0, 0, 24, 2, 0, 0]);
     let wrapped = m.wrap(memory.at, memory.len).expect("wrap the indices");
     let colour = [0.25f32, 0.5, 0.75, 1.0];
     let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
-    for indexed in [false, true] {
+    for (indexed, indirect) in [(false, false), (true, false), (false, true), (true, true)] {
         let target = m
             .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
             .expect("target");
@@ -1017,7 +1309,11 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
         s.scissors(&[[0, 0, 64, 64]]);
         s.args(stream::RenderStage::Object, (0, 0), &[]);
         s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
-        if indexed {
+        if indirect {
+            let indices = indexed.then_some(stream::GeometryIndices { wide: false, address: wrapped.gpu });
+            let (offset, stride) = if indexed { (64, 20) } else { (128, 16) };
+            s.indirect(stream::Indirect::Geometry { sizes: pipeline.threads, indices }, (wrapped.handle, offset), stride, 2, None, 1);
+        } else if indexed {
             let at = stream::GeometryIndices { wide: false, address: wrapped.gpu };
             s.draw_geometry(pipeline.threads, Some(at), 24, 1, 0, 0, 0);
         } else {
@@ -1042,10 +1338,121 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
                 wrong.push((x, y));
             }
         }
-        assert!(wrong.is_empty(), "indexed {indexed}: {} pixels wrong, the first at {:?}", wrong.len(), wrong.first());
+        assert!(wrong.is_empty(), "indexed {indexed}, indirect {indirect}: {} pixels wrong, the first at {:?}", wrong.len(), wrong.first());
         m.release(target.handle);
     }
     for h in [wrapped.handle, pipeline.handle] {
+        m.release(h);
+    }
+}
+
+/// Indirect rectangle-list records through the geometry emulation, plain
+/// (kind 4) and through 16-bit indices (kind 5), clamped on the GPU before
+/// the pass: a record of no vertices or no instances runs no groups, one of
+/// six vertices and two instances draws rectangles 0, 1, 8 and 9, and
+/// records past the count never run. A pipeline size of no vertices a group
+/// runs every record empty (no division by zero). Every pixel is checked.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn indirect_geometry_records_are_clamped_and_cut_by_the_count() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "indirect_geometry_records_are_clamped_and_cut_by_the_count";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_RECT, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let geometry = gdk_shader::emit::rectangle_gs(&vertex).expect("the rectangle geometry shader");
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA8_UNORM;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let program = crate::metal::Program::Geometry { vertex: &vertex, geometry: &geometry };
+    let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let memory = Memory::new(64 << 10);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    // Vertices (or indices) and instances a record; the rest 0.
+    const RECORDS: [[u32; 2]; 5] = [[3, 1], [0, 2], [6, 0], [6, 2], [24, 2]];
+    let words = memory.words();
+    for (i, [count, instances]) in RECORDS.iter().enumerate() {
+        // Draws 16 bytes apart; indexed draws 20 bytes apart from 0x100.
+        words[i * 4..i * 4 + 4].copy_from_slice(&[*count, *instances, 0, 0]);
+        words[0x100 / 4 + i * 5..0x100 / 4 + i * 5 + 5].copy_from_slice(&[*count, *instances, 0, 0, 0]);
+    }
+    // Indices 0 to 47, 16-bit, at 0x400: the same vertices as without.
+    for (i, v) in memory.bytes()[0x400..].chunks_mut(2).take(48).enumerate() {
+        v.copy_from_slice(&(i as u16).to_le_bytes());
+    }
+    let colour = [0.25f32, 0.5, 0.75, 1.0];
+    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let all: Vec<u32> = (0..16).collect();
+    let cases: [(Option<u32>, u64, &[u32]); 4] = [
+        (Some(4), pipeline.threads[0], &[0, 1, 8, 9]),
+        (Some(1), pipeline.threads[0], &[0]),
+        (None, pipeline.threads[0], &all),
+        (None, 0, &[]),
+    ];
+    for indexed in [false, true] {
+        for &(count, vertices, drawn) in &cases {
+            memory.words()[0x300 / 4] = count.unwrap_or(0);
+            let target = m
+                .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+                .expect("target");
+            let mut s = Stream::default();
+            let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, 64, 64]]);
+            s.args(stream::RenderStage::Object, (0, 0), &[]);
+            s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+            let sizes = [vertices, pipeline.threads[1], pipeline.threads[2]];
+            let counted = count.map(|_| (w.handle, 0x300));
+            if indexed {
+                let indices = Some(stream::GeometryIndices { wide: false, address: w.gpu + 0x400 });
+                s.indirect(stream::Indirect::Geometry { sizes, indices }, (w.handle, 0x100), 20, RECORDS.len() as u32, counted, 1 << 20);
+            } else {
+                s.indirect(stream::Indirect::Geometry { sizes, indices: None }, (w.handle, 0), 16, RECORDS.len() as u32, counted, 1 << 20);
+            }
+            s.end_pass();
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            let mut pixels = vec![0u8; 64 * 64 * 4];
+            m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+            let want = [64u8, 128, 191, 255];
+            let mut wrong = Vec::new();
+            for (i, p) in pixels.chunks(4).enumerate() {
+                // Row 0 is clip space's top (y = 1).
+                let (x, y) = (i % 64, 63 - i / 64);
+                let r = (y / 16 * 4 + x / 16) as u32;
+                let inside = drawn.contains(&r) && (4..12).contains(&(x % 16)) && (4..12).contains(&(y % 16));
+                let expected = if inside { want } else { [0; 4] };
+                if p.iter().zip(expected).any(|(&a, b)| a.abs_diff(b) > 1) {
+                    wrong.push((x, y));
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "indexed {indexed}, count {count:?}, {vertices} vertices a group: {} pixels wrong, the first at {:?}",
+                wrong.len(),
+                wrong.first()
+            );
+            m.release(target.handle);
+        }
+    }
+    for h in [w.handle, pipeline.handle] {
         m.release(h);
     }
 }
@@ -1208,7 +1615,9 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
             let what = stream::Indirect::Dispatch { pipeline: pipeline.handle, threads: pipeline.threads, heaps: (0, 0), arguments };
             s.indirect_with_flags(what, (w.handle, offset), 16, 1, Some((w.handle, 0x100)), WIDE, flags);
         };
-        for indirect_writer in [false, true] {
+        // The uncounted path reads the GPU-written argument through a
+        // new encoder. Exercise the fence with both scoped and global barriers.
+        for (indirect_writer, uncounted) in [(false, false), (true, false), (false, true), (true, true)] {
             let words = memory.words();
             words[..3].copy_from_slice(&[1, 1, 1]);
             words[0x100 / 4] = 1;
@@ -1221,14 +1630,26 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
             } else {
                 s.dispatch_with_flags(pipeline.handle, pipeline.threads, (0, 0), &generated, [1, 1, 1], flags);
             }
-            indirect(&mut s, GENERATED, &counter);
+            if uncounted {
+                if indirect_writer {
+                    s.barrier_resources(Stream::BARRIER_SCOPE_BUF_ONLY_BIT, &[w.handle]);
+                } else {
+                    s.barrier();
+                }
+                let what = stream::Indirect::Dispatch {
+                    pipeline: pipeline.handle, threads: pipeline.threads, heaps: (0, 0), arguments: &counter,
+                };
+                s.indirect_with_flags(what, (w.handle, GENERATED), 16, 1, None, WIDE, flags);
+            } else {
+                indirect(&mut s, GENERATED, &counter);
+            }
             let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
             assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
             assert_eq!(m.errors(), 0, "a command buffer ended in an error");
             assert_eq!(
                 memory.words()[0x200 / 4],
                 2,
-                "clamping must read the arguments written by the GPU (flags {flags:#x}, indirect writer {indirect_writer})"
+                "GPU-generated argument mismatch (flags {flags:#x}, indirect writer {indirect_writer}, uncounted {uncounted})"
             );
         }
     }
@@ -1307,6 +1728,257 @@ fn indirect_draws_run_their_records_up_to_the_count() {
         let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
         assert_eq!(wrong, 0, "indexed {indexed}: {wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
         m.release(target.handle);
+    }
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}
+
+/// Draws of fewer vertices than one triangle make nothing, on D3D12 as on
+/// Metal, but an Apple GPU can fault on one with millions of instances
+/// (seen from about 6M on an M4: kIOGPUCommandBufferCallbackErrorHang, and
+/// the command buffer's work is lost). Each such draw, direct or indirect,
+/// plain or indexed, with 2^24 instances, comes before a full-target
+/// triangle in one pass: it must leave no error and the triangle drawn.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn draws_of_no_whole_primitive_with_many_instances_are_skipped() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "draws_of_no_whole_primitive_with_many_instances_are_skipped";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    const TRIANGLE: u64 = 3;
+    const INSTANCES: u32 = 1 << 24;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA8_UNORM;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    // Indices (all 0) at 0x100; a plain record at 0, an indexed one at 0x40.
+    let colour = [0.25f32, 0.5, 0.75, 1.0];
+    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let errors_before = m.errors();
+    for vertices in [1u32, 2] {
+        for way in ["direct", "direct indexed", "indirect", "indirect indexed"] {
+            let words = memory.words();
+            words[..4].copy_from_slice(&[vertices, INSTANCES, 0, 0]);
+            words[0x40 / 4..0x40 / 4 + 5].copy_from_slice(&[vertices, INSTANCES, 0, 0, 0]);
+            let target = m
+                .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 8, height: 8, usage: 1 | 4, storage: 0, ..Default::default() })
+                .expect("target");
+            let mut s = Stream::default();
+            let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (8, 8), 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, 8.0, 8.0, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, 8, 8]]);
+            s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+            let index = (w.handle, 0x100);
+            match way {
+                "direct" => s.draw(TRIANGLE, 0, vertices, INSTANCES, 0),
+                "direct indexed" => s.draw_indexed(TRIANGLE, vertices, false, index, INSTANCES, 0, 0),
+                "indirect" => s.indirect(stream::Indirect::Draw { primitive: TRIANGLE }, (w.handle, 0), 16, 1, None, 1 << 20),
+                _ => {
+                    let what = stream::Indirect::Indexed { primitive: TRIANGLE, wide: false, index };
+                    s.indirect(what, (w.handle, 0x40), 20, 1, None, 1 << 20);
+                }
+            }
+            s.draw(TRIANGLE, 0, 3, 1, 0);
+            s.end_pass();
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), errors_before, "{way}, {vertices} vertices: a command buffer ended in an error");
+            let mut pixels = vec![0u8; 8 * 8 * 4];
+            m.texture_region(target.handle, false, (8, 8), pixels.as_mut_ptr(), 32);
+            let want = [64u8, 128, 191, 255];
+            let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
+            assert_eq!(wrong, 0, "{way}, {vertices} vertices: {wrong} of 64 pixels are not the triangle's; the first is {:?}", &pixels[..4]);
+            m.release(target.handle);
+        }
+    }
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}
+
+/// A draw of fewer vertices than one of its primitives runs no vertex
+/// program on Metal, and Metal runs none for the vertices past its last
+/// whole primitive either: skipping such draws leaves out no side effect
+/// Metal would make. vs_count counts its invocations in a root UAV; each
+/// topology is drawn with one vertex fewer than its primitive takes (none
+/// may run) and with exactly that many (one primitive an instance), direct
+/// or indirect, plain or indexed (indices 0, 1, 2), with 4 instances.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn draws_of_no_whole_primitive_run_no_vertex_program() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "draws_of_no_whole_primitive_run_no_vertex_program";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![
+            Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::Vertex },
+            Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel },
+        ],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_COUNT_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    const INSTANCES: u32 = 4;
+    // Records at 0 and 0x40, 16-bit indices at 0x100, the counter at 0x200.
+    const COUNTER: usize = 0x200;
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    memory.bytes()[0x100..0x106].copy_from_slice(&[0, 0, 1, 0, 2, 0]);
+    let counter = (w.gpu + COUNTER as u64).to_le_bytes();
+    // MTLPrimitiveTopologyClass, MTLPrimitiveType, the vertices one primitive takes.
+    let topologies = [(1u64, 0u64, 1u32, "points"), (2, 1, 2, "lines"), (2, 2, 2, "line strip"), (3, 3, 3, "triangles"), (3, 4, 3, "triangle strip")];
+    for (class, primitive, whole, label) in topologies {
+        let mut targets = RenderTargets { samples: 1, topology: class, ..Default::default() };
+        targets.colors[0] = RGBA8_UNORM;
+        targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+        let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+            Ok(p) => p,
+            Err(e) if e.contains("MACBOX_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return;
+            }
+            Err(e) => panic!("pipeline: {e}"),
+        };
+        for vertices in [whole - 1, whole] {
+            for way in ["direct", "direct indexed", "indirect", "indirect indexed"] {
+                let words = memory.words();
+                words[..4].copy_from_slice(&[vertices, INSTANCES, 0, 0]);
+                words[0x40 / 4..0x40 / 4 + 5].copy_from_slice(&[vertices, INSTANCES, 0, 0, 0]);
+                words[COUNTER / 4] = 0;
+                let target = m
+                    .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 8, height: 8, usage: 1 | 4, storage: 0, ..Default::default() })
+                    .expect("target");
+                let mut s = Stream::default();
+                let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+                s.pass(&[(attachment, [0.0; 4])], None, None, (8, 8), 1, 1);
+                s.render_pipeline(pipeline.handle, 0);
+                s.raster(0, 0, 0, [0.0; 3], 0);
+                s.viewports(&[[0.0, 0.0, 8.0, 8.0, 0.0, 1.0]]);
+                s.scissors(&[[0, 0, 8, 8]]);
+                s.args(stream::RenderStage::Vertex, (0, 0), &counter);
+                s.args(stream::RenderStage::Fragment, (0, 0), &[0; 16]);
+                let index = (w.handle, 0x100);
+                match way {
+                    "direct" => s.draw(primitive, 0, vertices, INSTANCES, 0),
+                    "direct indexed" => s.draw_indexed(primitive, vertices, false, index, INSTANCES, 0, 0),
+                    "indirect" => s.indirect(stream::Indirect::Draw { primitive }, (w.handle, 0), 16, 1, None, 1 << 20),
+                    _ => {
+                        let what = stream::Indirect::Indexed { primitive, wide: false, index };
+                        s.indirect(what, (w.handle, 0x40), 20, 1, None, 1 << 20);
+                    }
+                }
+                s.end_pass();
+                let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+                assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+                assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+                let want = if vertices < whole { 0 } else { whole * INSTANCES };
+                assert_eq!(memory.words()[COUNTER / 4], want, "{label}, {way}, {vertices} vertices: vertex program invocations");
+                m.release(target.handle);
+            }
+        }
+        m.release(pipeline.handle);
+    }
+    m.release(w.handle);
+}
+
+/// Indirect draws share a budget of 2^27 vertex instances a command buffer,
+/// past which records run empty. Records of 2^24 indices, all 0 (no
+/// triangle covers a pixel), spend the budget; a full-target triangle after
+/// them shows whether any was left. At 3 instances (2^24 x 3 a record, each
+/// under 2^26) two leave room and three do not. At 2^26 instances, cut to 4
+/// (2^26 a record: the clamp's path for records that large), one leaves
+/// room and two do not; uncut, the cost would wrap and the triangle draw.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn indirect_draws_past_the_budget_run_empty() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "indirect_draws_past_the_budget_run_empty";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA8_UNORM;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    // Records at 0; 16-bit indices from 0x10000: 2^24 zeros, then 0, 1, 2.
+    const INDICES: u64 = 0x10000;
+    const SPENT: u32 = 1 << 24;
+    let memory = Memory::new(INDICES as usize + (SPENT as usize + 3) * 2 + (64 << 10));
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let triangle = INDICES as usize + SPENT as usize * 2;
+    memory.bytes()[triangle..triangle + 6].copy_from_slice(&[0, 0, 1, 0, 2, 0]);
+    let colour = [0.25f32, 0.5, 0.75, 1.0];
+    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    for (instances, enough) in [(3u32, 3usize), (1 << 26, 2)] {
+        for (spenders, drawn) in [(enough - 1, true), (enough, false)] {
+            let words = memory.words();
+            for i in 0..spenders {
+                words[i * 5..i * 5 + 5].copy_from_slice(&[SPENT, instances, 0, 0, 0]);
+            }
+            words[spenders * 5..spenders * 5 + 5].copy_from_slice(&[3, 1, SPENT, 0, 0]);
+            let target = m
+                .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 8, height: 8, usage: 1 | 4, storage: 0, ..Default::default() })
+                .expect("target");
+            let mut s = Stream::default();
+            let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (8, 8), 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, 8.0, 8.0, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, 8, 8]]);
+            s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+            let what = stream::Indirect::Indexed { primitive: 3, wide: false, index: (w.handle, INDICES) };
+            s.indirect(what, (w.handle, 0), 20, spenders as u32 + 1, None, 1 << 20);
+            s.end_pass();
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(30)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            let mut pixels = vec![0u8; 8 * 8 * 4];
+            m.texture_region(target.handle, false, (8, 8), pixels.as_mut_ptr(), 32);
+            let want = if drawn { [64u8, 128, 191, 255] } else { [0; 4] };
+            let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
+            assert_eq!(
+                wrong,
+                0,
+                "{spenders} records of {instances} instances: {wrong} of 64 pixels are not {want:?}; the first is {:?}",
+                &pixels[..4]
+            );
+            m.release(target.handle);
+        }
     }
     m.release(w.handle);
     m.release(pipeline.handle);
@@ -3354,6 +4026,39 @@ fn mlock_pins_and_unpins_memory_across_metal_wrap_handoff() {
     );
     assert_eq!(memory.words()[0], 0x1234_5678, "memory contents preserved across mlock/wrap/munlock");
     m.release(wrapped.handle);
+}
+
+/// A standalone clear becomes a load-action clear at a different MRT slot.
+/// Keep the other slot's own clear and preserve integer conversion exactly.
+#[test]
+fn adjacent_color_clear_preserves_reordered_mrt_values() {
+    let Some(m) = bridge("adjacent_color_clear_preserves_reordered_mrt_values") else { return };
+    let make = || {
+        m.texture(TextureArgs {
+            kind: 2, format: format::mtl::RGBA8_UINT, width: 7, height: 3, usage: 1 | 4, storage: 0,
+            ..Default::default()
+        }).expect("integer color target")
+    };
+    let (a, b) = (make(), make());
+    let clear = stream::Attachment { texture: a.handle, load: 1, ..Default::default() };
+    let other = stream::Attachment { texture: b.handle, ..clear };
+    let mut s = Stream::default();
+    s.pass(&[(clear, [1.5, 2.5, 300.0, -1.0])], None, None, (7, 3), 1, 1);
+    s.end_pass();
+    s.pass(
+        &[(other, [9.0, 7.0, 5.0, 3.0]), (stream::Attachment { load: 0, ..clear }, [0.0; 4])],
+        None, None, (7, 3), 1, 1,
+    );
+    s.end_pass();
+    let serial = m.submit(&mut s).expect("submit MRT clear");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), 0);
+    for (target, expected) in [(a, [2, 2, 255, 0]), (b, [9, 7, 5, 3])] {
+        let mut pixels = [0u8; 7 * 3 * 4];
+        m.texture_region(target.handle, false, (7, 3), pixels.as_mut_ptr(), 7 * 4);
+        assert!(pixels.chunks_exact(4).all(|p| p == expected));
+        m.release(target.handle);
+    }
 }
 
 /// D3D11.3 functional spec 5.2.3.1: a render target of a UINT or SINT format

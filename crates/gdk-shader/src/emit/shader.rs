@@ -737,6 +737,16 @@ impl Shader {
         if passes != 0 {
             self.m.optimise(passes);
         }
+        if self.m.fast_fp {
+            self.m.strict_outputs = self
+                .outputs
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| matches!(o.kind, 1 | 2 | 3 | 17 | 18 | 19))
+                .map(|(id, _)| id as u32)
+                .collect();
+            self.m.optimise_agx();
+        }
         let compute = self.threads.is_some() && self.mesh.is_none() && self.gs.is_none();
         let msl = if compute {
             let threads = self.threads.unwrap();

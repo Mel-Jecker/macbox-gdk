@@ -263,9 +263,13 @@ pub(crate) struct Mac {
     /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
     pub read_marks_verify: bool,
     /// Coalesce title-memory read-miss marks into a single per-thread
-    /// first-miss-wins slot flushed once before shader return
+    /// slot flushed once before shader return
     /// (`emit::Options::coalesce_read_misses`, `lower::mem_cache`).
     pub coalesce_read_misses: bool,
+    /// Selective Apple-Silicon-safe fast-math (`emit::Options::fast_fp`).
+    pub fast_fp: bool,
+    /// Exact dynamic mesh output counts (`emit::Options::mesh_exact`).
+    pub mesh_exact: bool,
 }
 
 thread_local! {

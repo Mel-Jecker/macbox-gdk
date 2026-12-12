@@ -3068,3 +3068,108 @@ fn v_cvt_f32_f64_matches_ieee754() {
         );
     });
 }
+
+#[test]
+fn v_cmp_class_f32_constant_masks_match_rdna2() {
+    fn rdna_class_bit(x: u32) -> u32 {
+        let (neg, mag) = (x >> 31 != 0, x & 0x7FFF_FFFF);
+        let bit = match mag {
+            0x7F80_0001..=0x7FBF_FFFF => 0,
+            0x7FC0_0000.. => 1,
+            0x7F80_0000 => 9,
+            0x0080_0000.. => 8,
+            1.. => 7,
+            0 => 6,
+        };
+        match (neg, bit) {
+            (_, 0 | 1) => bit,
+            (true, b) => 11 - b,
+            (false, b) => b,
+        }
+    }
+    let edges: &[u32] = &[
+        0x0000_0000, 0x8000_0000, 0x0000_0001, 0x8000_0001,
+        0x007F_FFFF, 0x807F_FFFF, 0x0080_0000, 0x8080_0000,
+        0x3F80_0000, 0xBF80_0000, 0x7F7F_FFFF, 0xFF7F_FFFF,
+        0x7F80_0000, 0xFF80_0000, 0x7F80_0001, 0xFF80_0001,
+        0x7FBF_FFFF, 0xFFBF_FFFF, 0x7FC0_0000, 0xFFC0_0000,
+        0x7FFF_FFFF, 0xFFFF_FFFF,
+    ];
+    let masks: &[u32] = &[
+        0x003, 0x204, 0x1F8, 0x108, 0x207, 0x007, 0x203,
+        0x004, 0x200, 0x020, 0x040, 0x060, 0x001, 0x002,
+        0x008, 0x100, 0x010, 0x080, 0x090,
+    ];
+    let inputs: Vec<[u32; 4]> = edges.iter().map(|&x| [x, 0, 0, 0]).collect();
+    for &mask in masks {
+        // v_cmp_class_f32_e64 s6, v1, literal(mask); v_cndmask_b32_e64 v0, 0, 1, s6
+        let [w0, w1] = vop3(0x088, 6, vgpr(1), 0xFF, 0);
+        let shader = build_valu_cs(&[
+            w0,
+            w1,
+            mask,
+            vop3(0x101, 0, 0x80, 0x81, sgpr(6))[0],
+            vop3(0x101, 0, 0x80, 0x81, sgpr(6))[1],
+        ]);
+        run_cases(&shader, &inputs, |backend, _i, inp, got| {
+            let want = (mask >> rdna_class_bit(inp[0])) & 1;
+            assert_eq!(
+                got, want,
+                "{backend}: v_cmp_class_f32({:#010x}, {mask:#05x}) = {got}, want {want}",
+                inp[0],
+            );
+        });
+    }
+}
+
+#[test]
+fn fast_fp_fmad_rcp_and_nan_safety_on_gpu() {
+    let mac = lower::Mac {
+        fast_fp: true,
+        ..Default::default()
+    };
+    // 1. v_mul_f32_e64 v0, v1, v2; v_add_f32_e64 v0, v0, v3  (contracts to FMad + 0x19)
+    let [m0, m1] = vop3(0x108, 0, vgpr(1), vgpr(2), 0);
+    let [a0, a1] = vop3(0x103, 0, vgpr(0), vgpr(3), 0);
+    let fmad_shader = try_build_valu_cs_with(&[m0, m1, a0, a1], mac).expect("fast_fp fmad build");
+    let fmad_inputs: &[[u32; 4]] = &[
+        [2.5f32.to_bits(), 4.0f32.to_bits(), (-3.0f32).to_bits(), 0],
+        [(-1.5f32).to_bits(), 6.0f32.to_bits(), 9.25f32.to_bits(), 0],
+        [f32::NAN.to_bits(), 2.0f32.to_bits(), 1.0f32.to_bits(), 0],
+        [f32::INFINITY.to_bits(), 2.0f32.to_bits(), 1.0f32.to_bits(), 0],
+        [f32::NEG_INFINITY.to_bits(), 2.0f32.to_bits(), 1.0f32.to_bits(), 0],
+    ];
+    run_cases(&fmad_shader, fmad_inputs, |backend, i, inp, got| {
+        let a = f32::from_bits(inp[0]);
+        let b = f32::from_bits(inp[1]);
+        let c = f32::from_bits(inp[2]);
+        let got_f = f32::from_bits(got);
+        let want = a.mul_add(b, c);
+        if want.is_nan() {
+            assert!(got_f.is_nan(), "{backend} case {i}: got {got_f} ({got:#010x}), want NaN");
+        } else if want.is_infinite() {
+            assert_eq!(got_f, want, "{backend} case {i}: got {got_f}, want {want}");
+        } else {
+            assert!((got_f - want).abs() <= 1e-5, "{backend} case {i}: got {got_f}, want {want}");
+        }
+    });
+
+    // 2. v_rcp_f32 v0, v1  (1.0 / x with FastMathFlags 0x19)
+    let rcp_shader =
+        try_build_valu_cs_with(&[vop1(0x02a, 0, vgpr(1))], mac).expect("fast_fp rcp build");
+    let rcp_inputs: &[[u32; 4]] = &[
+        [2.0f32.to_bits(), 0, 0, 0],
+        [0.25f32.to_bits(), 0, 0, 0],
+        [(-4.0f32).to_bits(), 0, 0, 0],
+        [3.0f32.to_bits(), 0, 0, 0],
+    ];
+    run_cases(&rcp_shader, rcp_inputs, |backend, i, inp, got| {
+        let x = f32::from_bits(inp[0]);
+        let got_f = f32::from_bits(got);
+        let want = 1.0f32 / x;
+        assert!(
+            (got_f - want).abs() <= 1e-5,
+            "{backend} rcp case {i}: 1/{x} = {got_f}, want {want}"
+        );
+    });
+}
