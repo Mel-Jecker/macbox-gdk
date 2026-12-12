@@ -479,10 +479,14 @@ impl Module {
     pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
         let mut strict = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
-        let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
+        // Walked apart from `strict`: an instruction marked below for a reason
+        // of its own must not end the walk before what feeds it.
+        let mut walked = vec![false; self.insts.len()];
+        let mut mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
             if let V::Inst(idx) = v
-                && !strict[idx as usize]
+                && !walked[idx as usize]
             {
+                walked[idx as usize] = true;
                 strict[idx as usize] = true;
                 work.push(idx);
             }
@@ -2697,6 +2701,58 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
         assert_eq!(signed(-3), 7);
         assert_eq!(signed(2), 4);
+    }
+
+    #[test]
+    fn position_depth_clip_and_cull_outputs_are_strict() {
+        // The kinds as the signatures here declare them: clip is 6, cull 7,
+        // while 1 and 2 are the vertex and instance ids.
+        let strict: Vec<u8> = (0..=30).filter(|&k| crate::emit::shader::strict_semantic(k)).collect();
+        assert_eq!(strict, [3, 6, 7, 17, 18, 19]);
+    }
+
+    /// An instruction strict for a reason of its own (a bitcast's input, an
+    /// explicit pin, a non-finite operand) inside a position's dataflow must
+    /// not end the walk: two passes that compute one position would round it
+    /// differently and fail the depth comparison between them.
+    #[test]
+    fn strict_cone_passes_through_instructions_already_strict() {
+        for reason in 0..3 {
+            let mut m = Module { fast_fp: true, strict_outputs: vec![0], ..Default::default() };
+            let (void, i32t, i8t, f32t) = (m.void(), m.int(32), m.int(8), m.float());
+            let main_ty = m.func_ty(void, vec![]);
+            m.function("main", main_ty, None, true);
+            let in_ty = m.func_ty(f32t, vec![i32t, i32t]);
+            let in_fn = m.function("dx.op.loadInput.f32", in_ty, Some(Attr::ReadNone), false);
+            let st_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t]);
+            let st_fn = m.function("dx.op.storeOutput.f32", st_ty, Some(Attr::NoUnwind), false);
+            let b = m.new_block();
+            let (k0, k1, k5, col) = (m.i32(0), m.i32(1), m.i32(5), m.i8(0));
+            let x = m.call(b, in_fn, vec![k0, k0]);
+            let y = m.call(b, in_fn, vec![k0, k1]);
+            let mul = m.bin(b, Bin::Mul, x, y);
+            let add = m.bin(b, Bin::Add, mul, x);
+            let other = if reason == 2 { m.bin(b, Bin::SDiv, x, y) } else { y };
+            let mid = m.bin(b, Bin::Add, add, other);
+            match reason {
+                0 => {
+                    m.cast(b, Cast::Bitcast, mid, i32t);
+                }
+                1 => m.mark_strict_fp(mid),
+                _ => {}
+            }
+            let pos = m.bin(b, Bin::Mul, mid, y);
+            m.call(b, st_fn, vec![k5, k0, k0, col, pos]);
+            let colour = m.bin(b, Bin::Mul, x, x);
+            m.call(b, st_fn, vec![k5, k1, k0, col, colour]);
+            m.terminate(b, Term::Ret);
+
+            let strict = m.strict_fp_insts();
+            let is = |v: V| matches!(v, V::Inst(i) if strict[i as usize]);
+            assert!(is(pos) && is(mid), "reason {reason}");
+            assert!(is(add) && is(mul), "reason {reason}: the walk stopped at an instruction already strict");
+            assert!(!is(colour), "reason {reason}: other outputs stay fast");
+        }
     }
 
     /// A structured shader's shape: `stages` if/else diamonds in a row, each

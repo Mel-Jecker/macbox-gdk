@@ -271,6 +271,14 @@ pub(crate) struct Shader {
     pub clean: u32,
 }
 
+/// Output semantics whose whole dataflow stays strict under `fast_fp`, so
+/// passes that compute one position agree to the bit: DXIL semantic kinds
+/// `SV_Position` (3), `SV_ClipDistance` (6), `SV_CullDistance` (7) and
+/// `SV_Depth*` (17 to 19).
+pub(super) fn strict_semantic(kind: u8) -> bool {
+    matches!(kind, 3 | 6 | 7 | 17..=19)
+}
+
 impl Shader {
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
@@ -742,7 +750,7 @@ impl Shader {
                 .outputs
                 .iter()
                 .enumerate()
-                .filter(|(_, o)| matches!(o.kind, 1 | 2 | 3 | 17 | 18 | 19))
+                .filter(|(_, o)| strict_semantic(o.kind))
                 .map(|(id, _)| id as u32)
                 .collect();
             self.m.optimise_agx();
