@@ -872,6 +872,14 @@ pub(crate) fn record_metal(
     ))
 }
 
+#[cfg(windows)]
+impl MetalBack {
+    /// Title-memory byte range `[start, end)` this copy-back will write into.
+    pub(crate) fn range(&self) -> (usize, usize) {
+        (self.ticket.at, self.ticket.end)
+    }
+}
+
 /// Lands completed Metal texture copy-backs in submission order (deduplicating
 /// multiple writes to the same texture within one completed batch).
 #[cfg(windows)]

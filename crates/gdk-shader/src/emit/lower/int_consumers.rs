@@ -62,6 +62,9 @@ impl ValueReaders {
                             | "v_trunc_f32"
                             | "v_rndne_f32"
                             | "v_fract_f32"
+                            | "v_mul_legacy_f32"
+                            | "v_mad_legacy_f32"
+                            | "v_mac_legacy_f32"
                     )
             })
     }
@@ -69,7 +72,7 @@ impl ValueReaders {
 
 impl Lower<'_> {
     pub(super) fn float_only_result(&mut self, inst: &Inst) -> bool {
-        if !self.x.mac.fast_math || inst.writes.len() != 1 {
+        if (!self.x.mac.fast_math && self.x.mac.agx_fast_valu == 0) || inst.writes.len() != 1 {
             return false;
         }
         let (Reg::V(_), val) = inst.writes[0] else {
@@ -124,9 +127,20 @@ impl Lower<'_> {
                     median
                 } else {
                     let least = mm(self, false, lo, c);
-                    let ab = self.s.m.cmp(self.cur, pred::UNO, a, b);
-                    let nan3 = self.s.m.cmp(self.cur, pred::UNO, c, c);
-                    let nan = self.s.m.bin(self.cur, Bin::Or, ab, nan3);
+                    let nan = match (self.is_finite(a), self.is_finite(b), self.is_finite(c)) {
+                        (true, true, false) => self.s.m.cmp(self.cur, pred::UNO, c, c),
+                        (true, false, true) => self.s.m.cmp(self.cur, pred::UNO, b, b),
+                        (false, true, true) => self.s.m.cmp(self.cur, pred::UNO, a, a),
+                        _ => {
+                            let ab = self.s.m.cmp(self.cur, pred::UNO, a, b);
+                            if self.is_finite(c) {
+                                ab
+                            } else {
+                                let nan3 = self.s.m.cmp(self.cur, pred::UNO, c, c);
+                                self.s.m.bin(self.cur, Bin::Or, ab, nan3)
+                            }
+                        }
+                    };
                     let r = self.s.m.select(self.cur, nan, least, median);
                     self.note_flushed(r);
                     r

@@ -21,7 +21,7 @@ BREW="${BREW:-/opt/homebrew}"
 JOBS="$(sysctl -n hw.ncpu)"
 
 FEX_DARWIN_REPO="${FEX_DARWIN_REPO:-https://github.com/dbc-hbin/FEX-darwin.git}"
-FEX_DARWIN_COMMIT="${FEX_DARWIN_COMMIT:-0834800}"
+FEX_DARWIN_COMMIT="${FEX_DARWIN_COMMIT:-08348006f2362249d5d4957c955bfc3a9e76e0fd}"
 FEX_UPSTREAM_REPO="${FEX_UPSTREAM_REPO:-https://github.com/FEX-Emu/FEX.git}"
 FEX_UPSTREAM_TAG="${FEX_UPSTREAM_TAG:-FEX-2611}"
 FEX_UPSTREAM_COMMIT="${FEX_UPSTREAM_COMMIT:-e3b30dda25342362588ed1096494bea019cde4cd}"
@@ -59,12 +59,15 @@ if [[ ! -e $SRC/.git ]]; then
         "$FEX_UPSTREAM_COMMIT" \
         "refs/tags/${FEX_UPSTREAM_TAG}:refs/tags/${FEX_UPSTREAM_TAG}"
     git -C "$SRC" checkout -q --detach "$FEX_UPSTREAM_COMMIT"
+fi
+if [[ ! -f $SRC/Source/Common/cpp-optparse/CMakeLists.txt ]]; then
     git -C "$SRC" submodule update --init --depth 1 \
         External/fmt \
         External/range-v3 \
         External/rpmalloc \
         External/unordered_dense \
-        External/xxhash
+        External/xxhash \
+        Source/Common/cpp-optparse
 fi
 
 # 3. Apply the 5 hadron/ + 14 verified non-codegen local/ patches + MacBox perf patch.
@@ -139,12 +142,19 @@ if ! patch -d "$SRC" -p1 -R -f -s --dry-run < "$LAST_PATCH" > /dev/null 2>&1; th
 fi
 
 # 4. Configure and build ARM64EC PE translator (`libarm64ecfex.dll`).
+HOST_PAGE_SIZE="$(getconf PAGESIZE)"
 if [[ ! -f $OUT/build-arm64ec/build.ninja ]]; then
     echo "configuring FEX ARM64EC translator"
     cmake -G Ninja -S "$SRC" -B "$OUT/build-arm64ec" \
         -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
         -DCMAKE_TOOLCHAIN_FILE="$SRC/Data/CMake/toolchain_mingw.cmake" \
         -DMINGW_TRIPLE=arm64ec-w64-mingw32 \
+        -DTUNE_ARCH=generic \
+        -DTUNE_CPU=none \
+        -DRANGES_NATIVE=OFF \
+        -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF \
+        -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--section-alignment,$HOST_PAGE_SIZE" \
         -DBUILD_TESTING=OFF \
         -DBUILD_THUNKS=OFF \
         -DBUILD_FEX_LINUX_TESTS=OFF \

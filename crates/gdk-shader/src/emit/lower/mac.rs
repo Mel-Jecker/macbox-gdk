@@ -270,6 +270,8 @@ pub(crate) struct Mac {
     pub fast_fp: bool,
     /// Exact dynamic mesh output counts (`emit::Options::mesh_exact`).
     pub mesh_exact: bool,
+    /// Apple Silicon AGX VALU lowering mode (`emit::Options::agx_fast_valu`).
+    pub agx_fast_valu: u8,
 }
 
 thread_local! {

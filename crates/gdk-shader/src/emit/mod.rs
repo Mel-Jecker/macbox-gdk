@@ -1167,6 +1167,12 @@ pub struct Options {
     /// at its dominating block instead of reserving declared maxima on TBDR.
     /// The shader cache keys on it. Mac.
     pub mesh_exact: bool,
+    /// With [`Options::fast_fp`]: Apple Silicon AGX VALU lowering shortcuts
+    /// (`0` off; `1` hardware DAZ/FTZ + `nsz` min/max/omod lowering, exponent
+    /// interval finiteness propagation, and single-instruction `legacy_mul` for
+    /// finite/constant operands; `2` also lowers `legacy_mul` without zero
+    /// guards outside non-finite producer cones). The shader cache keys on it.
+    pub agx_fast_valu: u8,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1751,6 +1757,7 @@ fn emit_form_with(
             coalesce_read_misses: options.coalesce_read_misses,
             fast_fp: options.fast_fp,
             mesh_exact: options.mesh_exact,
+            agx_fast_valu: if options.fast_fp { options.agx_fast_valu } else { 0 },
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

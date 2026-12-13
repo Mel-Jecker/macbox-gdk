@@ -386,6 +386,45 @@ pub extern "system" fn SuspendThread(thread: *mut c_void) -> u32 {
     host::suspend_thread(thread)
 }
 
+/// `SetThreadPriority`. Under Wine on macOS, `THREAD_PRIORITY_IDLE` maps to
+/// the background QoS class, which the scheduler throttles to almost no CPU
+/// while other work is running (shader compilers, battery power). Titles
+/// start loader and streaming workers at that priority and wait on them, so
+/// startup could stall for minutes. Under Wine it is raised to
+/// `THREAD_PRIORITY_LOWEST`, still below normal; `MACBOX_CLAMP_IDLE_PRIO=0`
+/// keeps the requested priority.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    host::set_thread_priority(thread, effective_thread_priority(priority, clamp_idle_priority()))
+}
+
+const THREAD_PRIORITY_IDLE: i32 = -15;
+const THREAD_PRIORITY_LOWEST: i32 = -2;
+
+/// The priority passed to the host: `THREAD_PRIORITY_IDLE` becomes
+/// `THREAD_PRIORITY_LOWEST` when `clamp_idle`, every other value is kept.
+fn effective_thread_priority(priority: i32, clamp_idle: bool) -> i32 {
+    if clamp_idle && priority == THREAD_PRIORITY_IDLE { THREAD_PRIORITY_LOWEST } else { priority }
+}
+
+/// Whether idle priority is raised: under Wine unless
+/// `MACBOX_CLAMP_IDLE_PRIO` is `0`, `off` or `false` (any other value
+/// forces it on).
+fn clamp_idle_priority() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_clamp_idle(std::env::var("MACBOX_CLAMP_IDLE_PRIO").ok().as_deref())
+            .unwrap_or_else(host::under_wine)
+    })
+}
+
+fn parse_clamp_idle(value: Option<&str>) -> Option<bool> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    Some(!matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 /// The title's own `argc`/`argv`, set by `set_title_argv`: the host CRT's
 /// are those of MacBox's command line (`gdk-run run <exe> ... -- <args>`).
 static TITLE_ARGV: std::sync::OnceLock<(i32, usize)> = std::sync::OnceLock::new();
@@ -480,6 +519,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SuspendThread),
+            hle_export!(SetThreadPriority),
             hle_export!(__p___argc),
             hle_export!(__p___argv),
         ],
@@ -650,6 +690,16 @@ mod host {
         }
         host!("kernel32.dll", "SuspendThread": extern "system" fn(*mut c_void) -> u32)(thread)
     }
+
+    pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
+        host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(
+            thread, priority,
+        )
+    }
+
+    pub(super) fn under_wine() -> bool {
+        crate::modules::xmem::on_wine()
+    }
 }
 
 #[cfg(not(windows))]
@@ -719,11 +769,41 @@ mod host {
     pub(super) fn suspend_thread(_: *mut c_void) -> u32 {
         0
     }
+
+    pub(super) fn set_thread_priority(_: *mut c_void, _: i32) -> i32 {
+        1
+    }
+
+    pub(super) fn under_wine() -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_priority_is_raised_only_when_clamping() {
+        assert_eq!(effective_thread_priority(THREAD_PRIORITY_IDLE, true), THREAD_PRIORITY_LOWEST);
+        assert_eq!(effective_thread_priority(THREAD_PRIORITY_IDLE, false), THREAD_PRIORITY_IDLE);
+        for p in [-2, -1, 0, 1, 2, 15] {
+            assert_eq!(effective_thread_priority(p, true), p);
+            assert_eq!(effective_thread_priority(p, false), p);
+        }
+    }
+
+    #[test]
+    fn clamp_switch_parses() {
+        assert_eq!(parse_clamp_idle(None), None);
+        assert_eq!(parse_clamp_idle(Some("")), None);
+        for off in ["0", "off", "FALSE", "no"] {
+            assert_eq!(parse_clamp_idle(Some(off)), Some(false), "{off}");
+        }
+        for on in ["1", "on", "true"] {
+            assert_eq!(parse_clamp_idle(Some(on)), Some(true), "{on}");
+        }
+    }
 
     /// A thread of ours (started outside any title image) is not stopped
     /// when the title asks to suspend it.

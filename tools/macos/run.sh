@@ -157,7 +157,7 @@ if [ "$MACBOX_GPU" = metal ]; then
     # leaving shaders with stale/black textures and repeating frames.
     d MACBOX_UNIX_WATCH 0
     d MACBOX_METAL_RETINA 0
-    d MACBOX_METAL_RT_COMPRESS 1
+    d MACBOX_METAL_RT_COMPRESS 0
     d MACBOX_METAL_AMORTIZE_VIEW_PRUNE 1
     d MACBOX_METAL_CLEAN_VERIFY 1
     d MACBOX_METAL_BUFFER_CACHE 1
@@ -407,7 +407,7 @@ end_prefix() {
     if [ -n "$WINE_PID" ] && kill -0 "$WINE_PID" 2> /dev/null; then
         kill -TERM "$WINE_PID" 2> /dev/null || true
         wtries=0
-        while kill -0 "$WINE_PID" 2> /dev/null && [ "$wtries" -lt 60 ]; do
+        while kill -0 "$WINE_PID" 2> /dev/null && [ "$wtries" -lt 100 ]; do
             sleep 0.1
             wtries=$((wtries + 1))
         done

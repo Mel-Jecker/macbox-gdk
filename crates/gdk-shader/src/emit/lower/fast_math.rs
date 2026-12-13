@@ -70,6 +70,22 @@ const EXP: u32 = 0x7F80_0000;
 /// cannot overflow `f32` (`2^120 < 2^128`), so their product/sum stays finite.
 const BOUNDED_MAX: u32 = 0x5D80_0000;
 
+/// Unbiased exponent ceiling `E` (`|f32::from_bits(bits)| < 2^(E + 1)`) for a
+/// finite 32-bit float constant, or `None` for `±Inf` / `NaN`.
+pub(super) fn const_exp_bound(bits: u32) -> Option<i16> {
+    if (bits & EXP) == EXP {
+        return None;
+    }
+    let be = ((bits >> 23) & 0xFF) as i16;
+    Some(if (bits & 0x7FFF_FFFF) == 0 {
+        -127
+    } else if be == 0 {
+        -126
+    } else {
+        be - 127
+    })
+}
+
 /// What the lowering knows of float values it made ([`Mac::fast_math`]).
 #[derive(Default)]
 pub(super) struct Known {
@@ -87,6 +103,10 @@ pub(super) struct Known {
     /// Values guaranteed non-negative (`>= +0.0`, never `-0.0` or negative;
     /// may still be `+Inf` or `NaN` unless also in `finite`).
     pub non_neg: Set<V>,
+    /// Values guaranteed not `NaN`, not `-Inf`, and `> -2^(El + 1)`.
+    pub lower_exp: Map<V, i16>,
+    /// Values guaranteed not `NaN`, not `+Inf`, and `< +2^(Eu + 1)`.
+    pub upper_exp: Map<V, i16>,
 }
 
 impl Lower<'_> {
@@ -95,8 +115,8 @@ impl Lower<'_> {
         if let Some(k) = self.s.m.int_value(x) {
             let bits = k as u32;
             self.known.consts.insert(f, bits);
-            if bits & EXP != EXP {
-                self.known.finite.insert(f);
+            if let Some(e) = const_exp_bound(bits) {
+                self.note_symmetric_exp(f, e);
                 if (bits & 0x7FFF_FFFF) <= BOUNDED_MAX {
                     self.known.bounded.insert(f);
                 }
@@ -110,14 +130,63 @@ impl Lower<'_> {
     /// Notes that `f` is a value converted from an integer (`v_cvt_f32_*`).
     pub(super) fn note_from_int(&mut self, f: V) {
         self.known.from_int.insert(f);
+        self.note_symmetric_exp(f, 31);
+    }
+
+    /// Notes symmetric finite magnitude bound `|f| < 2^(exp + 1)`.
+    pub(super) fn note_symmetric_exp(&mut self, f: V, exp: i16) {
+        let e = exp.clamp(-127, 127);
+        self.known.lower_exp.insert(f, e);
+        self.known.upper_exp.insert(f, e);
         self.known.finite.insert(f);
-        self.known.bounded.insert(f);
+        if e <= 60 {
+            self.known.bounded.insert(f);
+        }
+    }
+
+    /// Notes one- or two-sided exponent bounds (`> -2^(lo+1)`, `< +2^(hi+1)`).
+    pub(super) fn note_exp_bounds(&mut self, f: V, lo: Option<i16>, hi: Option<i16>) {
+        if let Some(l) = lo {
+            self.known.lower_exp.insert(f, l.clamp(-127, 127));
+        }
+        if let Some(u) = hi {
+            self.known.upper_exp.insert(f, u.clamp(-127, 127));
+        }
+        if let Some(m) = self.max_exp(f) {
+            self.known.finite.insert(f);
+            if m <= 60 {
+                self.known.bounded.insert(f);
+            }
+        }
+    }
+
+    pub(super) fn lower_exp(&self, v: V) -> Option<i16> {
+        self.known
+            .lower_exp
+            .get(&v)
+            .copied()
+            .or_else(|| self.s.m.f32_bits(v).and_then(const_exp_bound))
+    }
+
+    pub(super) fn upper_exp(&self, v: V) -> Option<i16> {
+        self.known
+            .upper_exp
+            .get(&v)
+            .copied()
+            .or_else(|| self.s.m.f32_bits(v).and_then(const_exp_bound))
+    }
+
+    pub(super) fn max_exp(&self, v: V) -> Option<i16> {
+        match (self.lower_exp(v), self.upper_exp(v)) {
+            (Some(l), Some(u)) => Some(l.max(u)),
+            _ => None,
+        }
     }
 
     /// Notes that `f` is no denormal (the module notes, "Values known
     /// flushed"), with [`Mac::fast_flush`].
     pub(super) fn note_flushed(&mut self, f: V) {
-        if self.x.mac.fast_flush {
+        if self.x.mac.fast_flush || self.x.mac.agx_fast_valu != 0 {
             self.known.flushed.insert(f);
         }
     }
@@ -127,11 +196,14 @@ impl Lower<'_> {
         self.known.finite.contains(&v)
             || self.known.bounded.contains(&v)
             || self.known.from_int.contains(&v)
+            || self.max_exp(v).is_some()
     }
 
     /// Whether `v` is guaranteed finite with `|v| <= 2^60`.
     pub(super) fn is_bounded(&self, v: V) -> bool {
-        self.known.bounded.contains(&v) || self.known.from_int.contains(&v)
+        self.known.bounded.contains(&v)
+            || self.known.from_int.contains(&v)
+            || self.max_exp(v).is_some_and(|e| e <= 60)
     }
 
     /// Whether `v` is guaranteed not to be a 32-bit denormal.
@@ -142,6 +214,11 @@ impl Lower<'_> {
     /// Whether `v` is guaranteed `>= +0.0` (never negative and never `-0.0`).
     pub(super) fn is_non_neg(&self, v: V) -> bool {
         self.known.non_neg.contains(&v)
+            || self
+                .s
+                .m
+                .f32_bits(v)
+                .is_some_and(|b| (b & EXP) != EXP && (b & 0x8000_0000) == 0)
     }
 
     /// Propagates known float properties across `abs` / `neg` source modifiers.
@@ -170,19 +247,30 @@ impl Lower<'_> {
     /// [`Lower::ftz`] of a value known: itself, or a constant's flush as a
     /// constant; `None` otherwise, or without [`Mac::fast_flush`].
     pub(super) fn ftz_known(&mut self, f: V) -> Option<V> {
-        if !self.x.mac.fast_flush {
+        if !self.x.mac.fast_flush && self.x.mac.agx_fast_valu == 0 {
             return None;
         }
         if self.known.flushed.contains(&f) || self.known.from_int.contains(&f) {
             return Some(f);
         }
-        let k = *self.known.consts.get(&f)?;
+        let k = self
+            .known
+            .consts
+            .get(&f)
+            .copied()
+            .or_else(|| (self.x.mac.agx_fast_valu != 0).then(|| self.s.m.f32_bits(f)).flatten())?;
         if k & EXP != 0 {
             self.known.flushed.insert(f);
             return Some(f);
         }
-        let zero = self.s.m.i32(k & 0x8000_0000);
-        let r = self.as_float(zero);
+        let r = if self.x.mac.agx_fast_valu != 0 {
+            let r = self.s.m.f32(k & 0x8000_0000);
+            self.note_symmetric_exp(r, -127);
+            r
+        } else {
+            let zero = self.s.m.i32(k & 0x8000_0000);
+            self.as_float(zero)
+        };
         self.known.flushed.insert(r);
         Some(r)
     }
@@ -192,10 +280,9 @@ impl Lower<'_> {
     /// or the host flushes denormals ([`Mac::fast_flush`]).
     pub(super) fn saturate_known(&mut self, f: V) -> V {
         let r = self.unary(7, f);
-        self.known.finite.insert(r);
-        self.known.bounded.insert(r);
+        self.note_symmetric_exp(r, 0);
         self.known.non_neg.insert(r);
-        if self.is_flushed(f) || self.daz(&[f]) {
+        if self.x.mac.agx_fast_valu != 0 || self.is_flushed(f) || self.daz(&[f]) {
             self.note_flushed(r);
         }
         r
@@ -203,6 +290,14 @@ impl Lower<'_> {
 
     /// The bits of a float constant operand, with [`Mac::fast_math`].
     fn known_bits(&self, v: V) -> Option<u32> {
+        if self.x.mac.agx_fast_valu != 0 {
+            return self
+                .known
+                .consts
+                .get(&v)
+                .copied()
+                .or_else(|| self.s.m.f32_bits(v));
+        }
         self.x
             .mac
             .fast_math
@@ -258,7 +353,11 @@ impl Lower<'_> {
             let Some(k) = self.known_bits(constant).filter(|k| k & EXP != 0) else {
                 continue;
             };
-            let other = if beats(k) { other } else { self.ftz(other) };
+            let other = if beats(k) || (self.x.mac.agx_fast_valu != 0 && self.daz(&[other])) {
+                other
+            } else {
+                self.ftz(other)
+            };
             let (x, y) = if constant_second { (other, constant) } else { (constant, other) };
             return Some(self.binary(op, x, y));
         }
@@ -282,7 +381,36 @@ impl Lower<'_> {
 
     /// [`Lower::legacy_mul`] where an operand decides it (the module notes);
     /// `None`: as before.
-    pub(super) fn legacy_mul_known(&mut self, a: V, b: V) -> Option<V> {
+    pub(super) fn legacy_mul_known(&mut self, a: V, b: V, sign_zero_ok: bool) -> Option<V> {
+        if self.x.mac.agx_fast_valu != 0 {
+            let zero_exp = |l: &Self, v: V| l.known_bits(v).is_some_and(|k| k & EXP == 0);
+            if zero_exp(self, a) || zero_exp(self, b) {
+                let z = self.s.m.f32(0);
+                self.note_symmetric_exp(z, -127);
+                self.known.non_neg.insert(z);
+                self.note_flushed(z);
+                return Some(z);
+            }
+            let positive_normal =
+                |l: &Self, v: V| l.known_bits(v).is_some_and(|k| (0x0080_0000..EXP).contains(&k));
+            let int = |l: &Self, v: V| l.known.from_int.contains(&v);
+            if a == b
+                || (positive_normal(self, a)
+                    && (int(self, b) || (self.is_finite(b) && (self.is_non_neg(b) || sign_zero_ok))))
+                || (positive_normal(self, b)
+                    && (int(self, a) || (self.is_finite(a) && (self.is_non_neg(a) || sign_zero_ok))))
+                || (self.is_finite(a)
+                    && self.is_finite(b)
+                    && ((self.is_non_neg(a) && self.is_non_neg(b)) || sign_zero_ok))
+                || (self.x.mac.agx_fast_valu >= 2
+                    && sign_zero_ok
+                    && !self.s.m.may_be_non_finite_cone(a, 4)
+                    && !self.s.m.may_be_non_finite_cone(b, 4))
+            {
+                return Some(self.s.m.bin(self.cur, Bin::Mul, a, b));
+            }
+            return None;
+        }
         if !self.x.mac.fast_math {
             return None;
         }
@@ -312,10 +440,10 @@ impl Lower<'_> {
     }
 
     /// Emits `v == 0` (including 32-bit denormals): single `fcmp oeq v, 0.0`
-    /// on Apple GPUs (`daz`), or bitcast + exponent mask elsewhere.
+    /// on Apple GPUs (`daz` / `agx_fast_valu`), or bitcast + exponent mask elsewhere.
     pub(super) fn legacy_is_zero(&mut self, v: V) -> V {
         let c = self.cur;
-        if self.daz(&[v]) {
+        if self.x.mac.agx_fast_valu != 0 || self.daz(&[v]) {
             let fzero = self.s.m.f32(0);
             return self.s.m.cmp(c, pred::OEQ, v, fzero);
         }
@@ -327,11 +455,16 @@ impl Lower<'_> {
     }
 
     /// Computes the zero-override predicate for `legacy_mul(a, b)`, skipping
-    /// any operand statically known to have a nonzero exponent (cannot be `±0`
-    /// or denormal).
-    pub(super) fn legacy_zero_cond(&mut self, a: V, b: V) -> V {
-        let known_nz = |v: V| self.x.mac.fast_math && self.known_bits(v).is_some_and(|k| k & EXP != 0);
-        match (!known_nz(a), !known_nz(b)) {
+    /// any operand statically known to have a nonzero exponent (or whose
+    /// partner is proven finite under `agx_fast_valu`).
+    pub(super) fn legacy_zero_cond(&mut self, a: V, b: V, sign_zero_ok: bool) -> V {
+        let agx = self.x.mac.agx_fast_valu != 0;
+        let known_nz = |v: V| {
+            (self.x.mac.fast_math || agx) && self.known_bits(v).is_some_and(|k| k & EXP != 0)
+        };
+        let skip_a = known_nz(a) || (agx && sign_zero_ok && self.is_finite(b));
+        let skip_b = known_nz(b) || (agx && sign_zero_ok && self.is_finite(a));
+        match (!skip_a, !skip_b) {
             (true, true) => {
                 let az = self.legacy_is_zero(a);
                 let bz = self.legacy_is_zero(b);
@@ -348,6 +481,25 @@ impl Lower<'_> {
     /// in hardware, so only the `-0.0 -> +0.0` canonicalization via `fcmp oeq`
     /// is needed instead of bitcast-based `ftz` and exponent masking.
     pub(super) fn apply_omod_and_flush(&mut self, mut f: V, omod: u8) -> V {
+        if self.x.mac.agx_fast_valu != 0 {
+            self.note_flushed(f);
+            if omod == 0 {
+                return f;
+            }
+            let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(omod)];
+            let shift: i16 = [0, 1, 2, -1][usize::from(omod)];
+            let fk = self.s.m.f32(factor.to_bits());
+            let lo = self.lower_exp(f).and_then(|e| (e + shift <= 126).then_some(e + shift));
+            let hi = self.upper_exp(f).and_then(|e| (e + shift <= 126).then_some(e + shift));
+            let non_neg = self.is_non_neg(f);
+            let r = self.s.m.bin(self.cur, Bin::Mul, f, fk);
+            self.note_exp_bounds(r, lo, hi);
+            if non_neg {
+                self.known.non_neg.insert(r);
+            }
+            self.note_flushed(r);
+            return r;
+        }
         if self.daz(&[]) && self.s.m.arith_of_unknowns(f, self.s.t.f32) {
             self.note_flushed(f);
         }
@@ -381,7 +533,7 @@ impl Lower<'_> {
     /// in `self.floats` and preserving float properties so chained predicated
     /// float writes avoid `bitcast -> select(i32) -> bitcast` pairs.
     pub(super) fn write_f_guarded(&mut self, inst: &Inst, reg: u8, f: V, guard: Option<V>) -> bool {
-        if self.x.mac.fast_math
+        if (self.x.mac.fast_math || self.x.mac.agx_fast_valu != 0)
             && let Some(g) = guard
             && Self::sdwa_dst(inst).is_none()
             && let Some(new) = inst.write(Reg::V(reg))
@@ -398,6 +550,9 @@ impl Lower<'_> {
             let sel_i = self.as_int(sel_f);
             self.vals.insert(new, Val::I32(sel_i));
             self.floats.insert(new, sel_f);
+            let lo = self.lower_exp(f).zip(self.lower_exp(old_f)).map(|(a, b)| a.max(b));
+            let hi = self.upper_exp(f).zip(self.upper_exp(old_f)).map(|(a, b)| a.max(b));
+            self.note_exp_bounds(sel_f, lo, hi);
             if self.is_flushed(f) && self.is_flushed(old_f) {
                 self.note_flushed(sel_f);
             }
@@ -575,5 +730,238 @@ impl Lower<'_> {
         let bit = self.s.m.bin(c, Bin::LShr, mask, t);
         let bit = self.s.m.bin(c, Bin::And, bit, one);
         Ok(self.s.m.cmp(c, pred::NE, bit, zero))
+    }
+
+    pub(super) fn note_add_sub_bounds(&mut self, r: V, a: V, b: V, is_sub: bool) {
+        if self.x.mac.agx_fast_valu != 0 {
+            if let (Some(ea), Some(eb)) = (self.max_exp(a), self.max_exp(b)) {
+                let es = ea.max(eb) + 1;
+                if es <= 126 {
+                    self.note_symmetric_exp(r, es);
+                }
+            } else if self.is_bounded(a) && self.is_bounded(b) {
+                self.known.finite.insert(r);
+            }
+            if !is_sub && self.is_non_neg(a) && self.is_non_neg(b) {
+                self.known.non_neg.insert(r);
+            }
+        } else if self.is_bounded(a) && self.is_bounded(b) {
+            self.known.finite.insert(r);
+        }
+    }
+
+    pub(super) fn note_mul_bounds(&mut self, r: V, a: V, b: V) {
+        if self.x.mac.agx_fast_valu != 0 {
+            if let (Some(ea), Some(eb)) = (self.max_exp(a), self.max_exp(b)) {
+                let em = (ea + eb + 1).max(-127);
+                if em <= 126 {
+                    self.note_symmetric_exp(r, em);
+                }
+            } else if self.is_bounded(a) && self.is_bounded(b) {
+                self.known.finite.insert(r);
+            }
+            if (a == b && self.is_finite(a)) || (self.is_non_neg(a) && self.is_non_neg(b)) {
+                self.known.non_neg.insert(r);
+            }
+        } else if self.is_bounded(a) && self.is_bounded(b) {
+            self.known.finite.insert(r);
+        }
+    }
+
+    pub(super) fn note_fma_bounds(&mut self, r: V, a: V, b: V, c: V) {
+        if self.x.mac.agx_fast_valu != 0 {
+            if let (Some(ea), Some(eb), Some(ec)) =
+                (self.max_exp(a), self.max_exp(b), self.max_exp(c))
+            {
+                let ep = (ea + eb + 1).max(-127);
+                let es = ep.max(ec) + 1;
+                if ep <= 126 && es <= 126 {
+                    self.note_symmetric_exp(r, es);
+                }
+            } else if self.is_bounded(a) && self.is_bounded(b) && self.is_bounded(c) {
+                self.known.finite.insert(r);
+            }
+            if ((a == b && self.is_finite(a)) || (self.is_non_neg(a) && self.is_non_neg(b)))
+                && self.is_non_neg(c)
+            {
+                self.known.non_neg.insert(r);
+            }
+        } else if self.is_bounded(a) && self.is_bounded(b) && self.is_bounded(c) {
+            self.known.finite.insert(r);
+        }
+    }
+
+    pub(super) fn note_max_min_bounds(&mut self, r: V, max: bool, a: V, b: V) {
+        if self.is_bounded(a) && self.is_bounded(b) {
+            self.known.bounded.insert(r);
+            self.known.finite.insert(r);
+        } else if self.is_finite(a) && self.is_finite(b) {
+            self.known.finite.insert(r);
+        }
+        if self.is_non_neg(a) && self.is_non_neg(b) {
+            self.known.non_neg.insert(r);
+        }
+        if self.x.mac.agx_fast_valu != 0 {
+            if max {
+                let lo = match (self.lower_exp(a), self.lower_exp(b)) {
+                    (Some(la), Some(lb)) => Some(la.min(lb)),
+                    (Some(la), None) if self.is_finite(a) => Some(la),
+                    (None, Some(lb)) if self.is_finite(b) => Some(lb),
+                    _ => None,
+                };
+                let hi = self.upper_exp(a).zip(self.upper_exp(b)).map(|(ua, ub)| ua.max(ub));
+                self.note_exp_bounds(r, lo, hi);
+                if (self.is_finite(a) && self.is_non_neg(a))
+                    || (self.is_finite(b) && self.is_non_neg(b))
+                {
+                    self.known.non_neg.insert(r);
+                }
+            } else {
+                let lo = self.lower_exp(a).zip(self.lower_exp(b)).map(|(la, lb)| la.max(lb));
+                let hi = match (self.upper_exp(a), self.upper_exp(b)) {
+                    (Some(ua), Some(ub)) => Some(ua.min(ub)),
+                    (Some(ua), None) if self.is_finite(a) => Some(ua),
+                    (None, Some(ub)) if self.is_finite(b) => Some(ub),
+                    _ => None,
+                };
+                self.note_exp_bounds(r, lo, hi);
+            }
+        }
+    }
+
+    pub(super) fn note_max_min3_bounds(&mut self, r: V, name: &str, a: V, bb: V, cc: V) {
+        if self.is_bounded(a) && self.is_bounded(bb) && self.is_bounded(cc) {
+            self.known.bounded.insert(r);
+            self.known.finite.insert(r);
+        } else if self.is_finite(a) && self.is_finite(bb) && self.is_finite(cc) {
+            self.known.finite.insert(r);
+        }
+        if self.is_non_neg(a) && self.is_non_neg(bb) && self.is_non_neg(cc) {
+            self.known.non_neg.insert(r);
+        }
+        if self.x.mac.agx_fast_valu != 0 {
+            if name == "v_med3_f32" {
+                let exps: Vec<i16> = [a, bb, cc]
+                    .into_iter()
+                    .filter_map(|v| self.max_exp(v))
+                    .collect();
+                if exps.len() >= 2 {
+                    let m = exps.into_iter().max().unwrap_or(0);
+                    self.note_symmetric_exp(r, m);
+                }
+                let nn_fin = [a, bb, cc]
+                    .into_iter()
+                    .filter(|&v| self.is_finite(v) && self.is_non_neg(v))
+                    .count();
+                if nn_fin >= 2 {
+                    self.known.non_neg.insert(r);
+                }
+            } else {
+                let is_max = name == "v_max3_f32";
+                let tmp = self.s.m.f32(0);
+                self.note_max_min_bounds(tmp, is_max, a, bb);
+                self.note_max_min_bounds(r, is_max, tmp, cc);
+            }
+        }
+    }
+
+    pub(super) fn note_unary_bounds(&mut self, r: V, op: u32, a: V) {
+        if self.x.mac.agx_fast_valu == 0 {
+            return;
+        }
+        match op {
+            12 | 13 if self.is_finite(a) => {
+                self.note_symmetric_exp(r, 0);
+            }
+            22 if self.is_finite(a) => {
+                self.note_symmetric_exp(r, 0);
+                self.known.non_neg.insert(r);
+            }
+            24 if self.is_non_neg(a) => {
+                if let Some(ea) = self.max_exp(a) {
+                    self.note_symmetric_exp(r, (ea + 1).div_euclid(2));
+                } else if self.is_finite(a) {
+                    self.known.finite.insert(r);
+                }
+                if self.is_finite(a) {
+                    self.known.non_neg.insert(r);
+                }
+            }
+            26..=29 => {
+                if let Some(ea) = self.max_exp(a) {
+                    if ea < 126 {
+                        self.note_symmetric_exp(r, ea.max(0));
+                    }
+                } else if self.is_finite(a) {
+                    self.known.finite.insert(r);
+                }
+                if self.is_non_neg(a) {
+                    self.known.non_neg.insert(r);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn try_float_cndmask(
+        &mut self,
+        c: usize,
+        inst: &Inst,
+        cond: V,
+        guard: Option<V>,
+    ) -> Result<bool, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            return Ok(false);
+        };
+        if self.x.mac.agx_fast_valu == 0
+            || guard.is_some()
+            || v.sdwa.is_some()
+            || v.dpp.is_some()
+            || self.src0.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(Operand::Vector { reg, .. }) = v.dst else {
+            return Ok(false);
+        };
+        let reg_float = |l: &Self, k: usize| -> Option<V> {
+            match *v.src.get(k)? {
+                Operand::Vector { reg: sr, .. } => {
+                    inst.read(Reg::V(sr)).and_then(|val| l.floats.get(&val).copied())
+                }
+                Operand::Scalar { code: sr, .. } if sr != NULL => {
+                    inst.read(Reg::S(sr)).and_then(|val| l.floats.get(&val).copied())
+                }
+                _ => None,
+            }
+        };
+        let (Some(fa), Some(fb)) = (reg_float(self, 0), reg_float(self, 1)) else {
+            return Ok(false);
+        };
+        if !self.float_only_result(inst) {
+            return Ok(false);
+        }
+        let rf = self.s.m.select(c, cond, fb, fa);
+        let lo = self.lower_exp(fa).zip(self.lower_exp(fb)).map(|(x, y)| x.max(y));
+        let hi = self.upper_exp(fa).zip(self.upper_exp(fb)).map(|(x, y)| x.max(y));
+        self.note_exp_bounds(rf, lo, hi);
+        if self.is_flushed(fa) && self.is_flushed(fb) {
+            self.note_flushed(rf);
+        }
+        if self.is_finite(fa) && self.is_finite(fb) {
+            self.known.finite.insert(rf);
+        }
+        if self.is_bounded(fa) && self.is_bounded(fb) {
+            self.known.bounded.insert(rf);
+        }
+        if self.is_non_neg(fa) && self.is_non_neg(fb) {
+            self.known.non_neg.insert(rf);
+        }
+        let ri = self.as_int(rf);
+        self.write(inst, Reg::V(reg), ri, None);
+        if let Some(new) = inst.write(Reg::V(reg)) {
+            self.floats.insert(new, rf);
+        }
+        Ok(true)
     }
 }

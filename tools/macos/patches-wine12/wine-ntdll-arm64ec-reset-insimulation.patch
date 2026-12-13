@@ -1,0 +1,30 @@
+# Reset ARM64EC translator simulation state when ResetToConsistentState leaves
+# TEB->ChpeV2CpuAreaInfo->InSimulation set (e.g. Apple's libcrossarchitecture.dll
+# on normal ContextAmd64 != NULL exceptions).
+#
+# When native ARM64EC VEH handlers run without crossing ExitToX64, a stale
+# InSimulation == 1 persists into NtContinue -> raise(SIGUSR2), causing
+# libcrossarchitecture.so to swallow SIGUSR2 and branch the ARM64 CPU directly
+# to raw x86-64 code. Returning KiUserExceptionDispatcher_thunk routes through
+# Wine's existing ExitToX64 -> x64 ret -> host-boundary path, clearing both
+# InSimulation and the translator's internal EmulationState, with zero overhead
+# on FEX (where ResetToConsistentState already clears InSimulation).
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1352,8 +1352,13 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD
+     if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
+     init_xcontext( context, arm_ctx );
+     if (pResetToConsistentState) pResetToConsistentState( rec, &context->c.AMD64_Context, arm_ctx );
+-    /* call x64 dispatcher if the thunk or the function pointer was modified */
+-    if (pWow64PrepareForException || memcmp( KiUserExceptionDispatcher_thunk, KiUserExceptionDispatcher_orig,
++    /* call x64 dispatcher if the thunk or the function pointer was modified,
++     * or if the translator left InSimulation set after ResetToConsistentState
++     * (crossing ExitToX64 -> x64 ret -> host boundary clears both InSimulation
++     * and the translator's internal active-emulation state). */
++    if ((get_arm64ec_cpu_area() && get_arm64ec_cpu_area()->InSimulation &&
++         __os_arm64x_dispatch_call_no_redirect) ||
++        pWow64PrepareForException || memcmp( KiUserExceptionDispatcher_thunk, KiUserExceptionDispatcher_orig,
+                                              sizeof(KiUserExceptionDispatcher_orig) ))
+         return KiUserExceptionDispatcher_thunk;
+     return NULL;

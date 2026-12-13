@@ -64,9 +64,11 @@ static int adjacent_clear_kills_color_store(const u64 *o, const u64 *w, u64 word
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
 struct submit_args { u64 stream, words, ok, serial, bad, flags, drains, drain_empty, drain_ns; };
+#include "mtl4_cmd.h"
 static NTSTATUS submit(void *p)
 {
     pcore_promote_thread_once();
+    if (mtl4_cmd_active()) return submit_mtl4((struct submit_args *)p);
     struct submit_args *a = p;
     a->drains = 0;
     a->drain_empty = 0;
@@ -4748,13 +4750,16 @@ static NTSTATUS archive_stats(void *p)
 {
     struct archive_stats_args *a = p;
     if (a->flush && archive_save_queue) {
-        dispatch_sync(archive_save_queue, ^{
+        if (archive_save_group) {
+            dispatch_group_wait(archive_save_group, DISPATCH_TIME_FOREVER);
+        }
+        dispatch_barrier_sync(archive_save_queue, ^{
             @autoreleasepool {
                 save_archive_on_queue();
             }
         });
     }
-    if (a->flush && prebuild_mode()) {
+    if (a->flush && prebuild_mode() && !mtl4_compiler_active) {
         prebuild_flush_all_slots();
     }
     a->enabled = archive_write_enabled();
@@ -6358,16 +6363,17 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     int revoked = atomic_load_explicit(&gpu_revoked, memory_order_acquire);
     int all_drained = 0;
     if (for_exit && !revoked) {
-        if (event && d0 > 0 && event.signaledValue < d0) [event waitUntilSignaledValue:d0 timeoutMS:1000];
-        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) [compute_event waitUntilSignaledValue:c0 timeoutMS:1000];
-        if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) [rt_event waitUntilSignaledValue:rt0 timeoutMS:200];
-        if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) [rt_tlas_event waitUntilSignaledValue:rtt0 timeoutMS:200];
+        if (event && d0 > 0 && event.signaledValue < d0) [event waitUntilSignaledValue:d0 timeoutMS:2500];
+        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) [compute_event waitUntilSignaledValue:c0 timeoutMS:2500];
+        if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) [rt_event waitUntilSignaledValue:rt0 timeoutMS:300];
+        if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) [rt_tlas_event waitUntilSignaledValue:rtt0 timeoutMS:300];
         if (ap_done_ev && ap_done_seq > 0 && ap_done_ev.signaledValue < ap_done_seq) [ap_done_ev waitUntilSignaledValue:ap_done_seq timeoutMS:500];
         all_drained = 1;
         if (event && d0 > 0 && event.signaledValue < d0) all_drained = 0;
         if (compute_event && c0 > 0 && compute_event.signaledValue < c0) all_drained = 0;
         if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) all_drained = 0;
         if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) all_drained = 0;
+        if (ap_done_ev && ap_done_seq > 0 && ap_done_ev.signaledValue < ap_done_seq) all_drained = 0;
     }
 
     // Ensure async present worker is idle before ending residency so it cannot
@@ -6398,7 +6404,10 @@ ap_done_wait:
     u64 max_c = s0 > c0 ? s0 : c0;
     u64 bumped = 0;
     bumped += (u64)bump_shared_event(event, max_d + 1024);
-    if (!all_drained || revoked) {
+    // During process exit, never submit a fresh `order_recovery_queue` command
+    // buffer via `order_release` right before ending residency and exiting:
+    // an unwaited CB on exit can wedge AGXDeviceUserClient in kernel `?E`.
+    if (!for_exit && (!all_drained || revoked)) {
         bumped += (u64)order_release(queue_order_seq + 1024);
     } else {
         bumped += (u64)bump_shared_event(queue_order_event, queue_order_seq + 1024);
@@ -6411,10 +6420,18 @@ ap_done_wait:
     bumped += (u64)bump_shared_event(ap_done_ev, ap_done_seq + 1024);
     if (s0 > 0) mark_serial_done(s0);
 
-    if ((!all_drained || revoked) && bumped > 0) {
+    if (for_exit && !all_drained && !revoked) {
+        // Give any CBs unblocked by the event bumps a chance to retire cleanly
+        // before detaching residency sets or dropping heap references.
+        usleep(100000);
+        all_drained = 1;
+        if (event && d0 > 0 && event.signaledValue < d0) all_drained = 0;
+        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) all_drained = 0;
+    } else if ((!all_drained || revoked) && bumped > 0) {
         usleep(25000);
     }
 
+    mtl4_cmd_teardown();
     if (atomic_load_explicit(&residency_ended, memory_order_acquire) == 0) {
         id<MTLCommandQueue> queues[4] = { queue, compute_queue, rt_queue, ap_queue };
         id<MTLResidencySet> sets[4] = { residency, residency_wraps, residency_recent, residency_rt };
@@ -6434,8 +6451,10 @@ ap_done_wait:
             for (int si = 0; si < 4; si++) {
                 if (sets[si]) {
                     [sets[si] endResidency];
-                    [sets[si] removeAllAllocations];
-                    [sets[si] commit];
+                    if (all_drained || !for_exit) {
+                        [sets[si] removeAllAllocations];
+                        [sets[si] commit];
+                    }
                 }
             }
             residency_added = 0;
@@ -6450,7 +6469,7 @@ ap_done_wait:
         }
         os_unfair_lock_unlock(&residency_lock);
     }
-    if (for_exit) {
+    if (for_exit && all_drained) {
         if (trylock_unfair_ms(&tex_heap_lock, 200)) {
             [tex_heaps removeAllObjects];
             [tex_heaps_small removeAllObjects];

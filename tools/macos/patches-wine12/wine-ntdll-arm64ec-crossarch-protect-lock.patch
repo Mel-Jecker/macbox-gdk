@@ -1,0 +1,62 @@
+# Avoid holding libcrossarchitecture.dll's global NotifyMemoryProtect spinlock
+# across syscall_NtProtectVirtualMemory for PAGE_READONLY / PAGE_READWRITE
+# transitions (such as write-watch page guards on non-executable GPU data pages).
+#
+# Under heavy multi-threaded streaming (400-550 VirtualProtect calls/frame),
+# holding CrossArch's global spinlock across Wine's virtual_mutex + macOS
+# mprotect inflates per-call latency from ~5.5 us to 9.7-21.4 us. Running the
+# syscall first and notifying pre/post back-to-back on success keeps
+# permission_tracker synchronized (and still invalidates JIT code if the range
+# was executable) while shrinking spinlock hold time ~25x. FEX and
+# PAGE_NOACCESS / executable transitions stay on the unchanged pre/post path.
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -70,6 +70,7 @@ static void     (WINAPI *pUpdateProcessorInformation)(SYSTEM_CPU_INFORMATION*);
+ static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX] = { [PF_AVX_INSTRUCTIONS_AVAILABLE] = TRUE };
+ 
+ static BYTE KiUserExceptionDispatcher_orig[16]; /* to detect patching */
++static BOOLEAN arm64ec_is_crossarch;
+ extern void KiUserExceptionDispatcher_thunk(void) asm("EXP+#KiUserExceptionDispatcher");
+ 
+ static inline CHPE_V2_CPU_AREA_INFO *get_arm64ec_cpu_area(void)
+@@ -201,6 +202,13 @@ NTSTATUS arm64ec_process_init( HMODULE module )
+     NTSTATUS status = STATUS_SUCCESS;
+     CHPEV2_PROCESS_INFO *info = (CHPEV2_PROCESS_INFO *)(RtlGetCurrentPeb() + 1);
+     const IMAGE_ARM64EC_METADATA *metadata = arm64ec_get_module_metadata( module );
++    {
++        ULONG exp_size;
++        const IMAGE_EXPORT_DIRECTORY *exports = RtlImageDirectoryEntryToData( module, TRUE,
++                                                    IMAGE_DIRECTORY_ENTRY_EXPORT, &exp_size );
++        if (exports && exports->Name)
++            arm64ec_is_crossarch = !_stricmp( (const char *)module + exports->Name, "libcrossarchitecture.dll" );
++    }
+ 
+     __os_arm64x_dispatch_call_no_redirect = RtlFindExportedRoutineByName( module, "ExitToX64" );
+     __os_arm64x_dispatch_fptr = RtlFindExportedRoutineByName( module, "DispatchJump" );
+@@ -811,6 +819,25 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
+     if (!enter_syscall_callback())
+         return syscall_NtProtectVirtualMemory( process, addr_ptr, size_ptr, new_prot, old_prot );
+ 
++    /* Apple's libcrossarchitecture.dll!NotifyMemoryProtect holds a global spinlock
++     * between its pre and post notifications. For PAGE_READONLY / PAGE_READWRITE
++     * transitions (e.g. write-watch page guards on data pages), pre only updates
++     * permission_tracker (and invalidates JIT cache if the range was executable),
++     * while post only releases the spinlock. Run the syscall outside that spinlock
++     * and notify only on success, keeping PAGE_NOACCESS/exec on the full pre/post path. */
++    if (arm64ec_is_crossarch && is_current && pNotifyMemoryProtect &&
++        (new_prot == PAGE_READONLY || new_prot == PAGE_READWRITE))
++    {
++        status = syscall_NtProtectVirtualMemory( process, addr_ptr, size_ptr, new_prot, old_prot );
++        if (!status)
++        {
++            pNotifyMemoryProtect( *addr_ptr, *size_ptr, new_prot, FALSE, 0 );
++            pNotifyMemoryProtect( *addr_ptr, *size_ptr, new_prot, TRUE, status );
++        }
++        leave_syscall_callback();
++        return status;
++    }
++
+     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualProtect,
+                                                       *addr_ptr, *size_ptr, 2, new_prot, 0 );
+     else if (pNotifyMemoryProtect) pNotifyMemoryProtect( *addr_ptr, *size_ptr, new_prot, FALSE, 0 );

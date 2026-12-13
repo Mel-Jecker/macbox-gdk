@@ -74,8 +74,15 @@ impl Lower<'_> {
     // shortcut: the descriptor's channel swizzle is taken as the identity
     // (it is for raw views and the descriptors code builds), elements of 4
     // bytes or more as dword-aligned.
-    fn format_load(&mut self, h: V, off: V, format: u8, channels: u32) -> Result<Vec<V>, Why> {
+    fn format_load(
+        &mut self,
+        h: V,
+        off: V,
+        format: u8,
+        channels: u32,
+    ) -> Result<(Vec<V>, Vec<Option<V>>), Why> {
         let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
+        let agx = self.x.mac.agx_fast_valu != 0;
         let c = self.cur;
         let total: u32 = bits.iter().sum();
         let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
@@ -100,8 +107,9 @@ impl Lower<'_> {
         } else {
             load(self, off, total / 32)
         };
-        let float = |l: &mut Self, f: V| l.as_int(f);
+        let float = |l: &mut Self, f: V| (l.as_int(f), agx.then_some(f));
         let mut out = Vec::new();
+        let mut f_out = Vec::new();
         let mut at = 0;
         for &w in bits {
             let word = words[(at / 32) as usize];
@@ -127,7 +135,7 @@ impl Lower<'_> {
             // A normalized format's ends are exactly 1.0 and -1.0. The host
             // may divide through a reciprocal and land just below 1.0: RDNA
             // 4 loaded 16_16_UNORM's 65535 as the half 0x3BFF, not 0x3C00.
-            let x = match numeric {
+            let (x, fx) = match numeric {
                 Numeric::Unorm => {
                     let top = (1u64 << w) - 1;
                     let q = if w <= 16 {
@@ -141,6 +149,11 @@ impl Lower<'_> {
                     let (high, one) = (self.s.m.i32(top as u32), self.s.m.f32(1.0f32.to_bits()));
                     let at_top = self.s.m.cmp(c, pred::EQ, field, high);
                     let q = self.s.m.select(c, at_top, one, q);
+                    if agx {
+                        self.note_symmetric_exp(q, 0);
+                        self.known.non_neg.insert(q);
+                        self.note_flushed(q);
+                    }
                     float(self, q)
                 }
                 Numeric::Snorm => {
@@ -170,20 +183,33 @@ impl Lower<'_> {
                     let minus_one = self.s.m.f32((-1.0f32).to_bits());
                     let at_bottom = self.s.m.cmp(c, pred::SLE, s, low);
                     let q = self.s.m.select(c, at_bottom, minus_one, q);
+                    if agx {
+                        self.note_symmetric_exp(q, 0);
+                        self.note_flushed(q);
+                    }
                     float(self, q)
                 }
                 Numeric::Uscaled => {
                     let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
+                    if agx {
+                        self.note_symmetric_exp(f, 31);
+                        self.known.non_neg.insert(f);
+                        self.note_flushed(f);
+                    }
                     float(self, f)
                 }
                 Numeric::Sscaled => {
                     let s = signed(self);
                     let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
+                    if agx {
+                        self.note_symmetric_exp(f, 31);
+                        self.note_flushed(f);
+                    }
                     float(self, f)
                 }
-                Numeric::Uint => field,
-                Numeric::Sint => signed(self),
-                Numeric::Float if w == 32 => field,
+                Numeric::Uint => (field, None),
+                Numeric::Sint => (signed(self), None),
+                Numeric::Float if w == 32 => (field, None),
                 Numeric::Float => {
                     let h = match half_shift(w) {
                         0 => field,
@@ -197,16 +223,22 @@ impl Lower<'_> {
                 }
             };
             out.push(x);
+            f_out.push(fx);
         }
-        let one = match numeric {
-            Numeric::Uint | Numeric::Sint => 1,
-            _ => 1.0f32.to_bits(),
-        };
+        let is_int_fmt = matches!(numeric, Numeric::Uint | Numeric::Sint);
+        let one = if is_int_fmt { 1 } else { 1.0f32.to_bits() };
         for k in out.len() as u32..channels {
-            out.push(self.s.m.i32(if k == 3 { one } else { 0 }));
+            let bits = if k == 3 { one } else { 0 };
+            out.push(self.s.m.i32(bits));
+            f_out.push(if agx && !is_int_fmt {
+                Some(self.s.m.f32(bits))
+            } else {
+                None
+            });
         }
         out.truncate(channels as usize);
-        Ok(out)
+        f_out.truncate(channels as usize);
+        Ok((out, f_out))
     }
 
     fn buffer_atomic_op(&mut self, op: u32, h: V, coords: [V; 3], vals: &[V]) -> V {
@@ -767,12 +799,20 @@ impl Lower<'_> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            let mut xs = self.format_load(h, off, f, count)?;
+            let (mut xs, fxs) = self.format_load(h, off, f, count)?;
             if d16 {
                 xs = self.d16_channels(f, xs)?;
             }
+            let track_floats =
+                self.x.mac.agx_fast_valu != 0 && !d16 && guard.is_none() && Self::sdwa_dst(inst).is_none();
             for (k, x) in xs.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
+                if track_floats
+                    && let Some(Some(fv)) = fxs.get(k).copied()
+                    && let Some(new) = inst.write(Reg::V(reg + k as u8))
+                {
+                    self.floats.insert(new, fv);
+                }
             }
             return Ok(());
         }

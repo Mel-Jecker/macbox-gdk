@@ -590,6 +590,7 @@ impl Module {
     /// Runs the full Apple-Silicon-safe AGX pass suite (all register-neutral
     /// or register-reducing).
     pub(crate) fn optimise_agx(&mut self) {
+        self.drop_dead();
         let _ = self.dedup_barriers();
         let _ = self.fold_uniform_wave_reads();
         let _ = self.fold_bitcast_fabs_fneg();

@@ -270,6 +270,27 @@ impl Segment {
         }
     }
 
+    /// Appends every title-memory virtual address range `[start, end)` that
+    /// `pay()` will write on the CPU when this segment completes (unwrapped
+    /// texture-to-buffer downloads and texture copy-backs).
+    pub(crate) fn cpu_write_ranges(&self, out: &mut Vec<(usize, usize)>) {
+        for d in &self.buffer_downloads {
+            if d.len > 0 {
+                let start = d.dst_va as usize;
+                let end = start.saturating_add(d.len);
+                if end > start {
+                    out.push((start, end));
+                }
+            }
+        }
+        for b in &self.texbacks {
+            let (start, end) = b.range();
+            if end > start {
+                out.push((start, end));
+            }
+        }
+    }
+
     /// Copies any unwrapped texture-to-buffer staging downloads back into title
     /// memory once the GPU has finished running this segment, and notifies
     /// `crate::watch` of any GPU writes into title memory.

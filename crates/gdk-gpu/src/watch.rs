@@ -155,6 +155,21 @@ pub fn rosetta() -> bool {
     wine_darwin() && !native_arm64_wine()
 }
 
+/// Whether this process is running under Apple's CrossArchitecture.framework
+/// x86-64 translator (`libcrossarchitecture.dll`) inside native ARM64 Wine.
+pub fn crossarch() -> bool {
+    static CROSSARCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CROSSARCH.get_or_init(|| {
+        if !native_arm64_wine() {
+            return false;
+        }
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+        // SAFETY: `GetModuleHandleA` with a static NUL-terminated name only
+        // inspects the loaded module list.
+        unsafe { !GetModuleHandleA(c"libcrossarchitecture.dll".as_ptr().cast()).is_null() }
+    })
+}
+
 /// The unit tracked and copied: 64 KiB, the console's page. Finer units
 /// made the checks of the world's big buffers cost more than the copies
 /// they saved.
@@ -6888,5 +6903,13 @@ pub(crate) mod tests {
         title_memory_remapped(base, PAGE);
         free(alias);
         free(base);
+    }
+
+    #[test]
+    fn crossarch_detection_matches_loaded_module() {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+        // SAFETY: static NUL-terminated module name; read-only PEB lookup.
+        let loaded = unsafe { !GetModuleHandleA(c"libcrossarchitecture.dll".as_ptr().cast()).is_null() };
+        assert_eq!(crossarch(), native_arm64_wine() && loaded);
     }
 }

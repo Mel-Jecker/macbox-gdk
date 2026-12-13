@@ -13,7 +13,7 @@
 //! serial submitted.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,8 @@ use crate::queue::Written;
 #[derive(Default)]
 struct Owed {
     serial: u64,
+    /// Highest `ENQUEUED_SEQ` submission token included in this completion entry.
+    max_seq: u64,
     writes: Vec<(u64, Written, usize)>,
     signals: Vec<(usize, u64)>,
     /// IDs in [`PENDING`] cleared once `pay` has written `writes` and `signals`.
@@ -47,6 +49,7 @@ struct Owed {
 impl Owed {
     // Both worker coalescing and same-serial completion must retain every GPU dependency.
     fn append(&mut self, other: Self) {
+        self.max_seq = self.max_seq.max(other.max_seq);
         self.writes.extend(other.writes);
         self.signals.extend(other.signals);
         self.pending_ids.extend(other.pending_ids);
@@ -58,23 +61,49 @@ impl Owed {
     }
 }
 
-/// Bottom-of-pipe writes and fence signals already submitted to Metal's single
-/// FIFO command queue but not yet paid to CPU memory / `crate::fence`.
-/// Visible only to `pump`'s GPU-to-GPU dependency checks so dependent work
-/// streams onto the GPU without waiting for a CPU completion round-trip.
+/// Bottom-of-pipe writes, CPU-side completion copy-backs, and fence signals
+/// already submitted to Metal's single FIFO command queue but not yet paid to
+/// CPU memory / `crate::fence`. Visible to `pump`'s GPU-to-GPU dependency
+/// checks and to `memory::unwrap*` so unmapping/remapping a VA drains any
+/// pending CPU write targeting that VA first.
 struct PendingEntry {
     id: u64,
+    /// Submission token assigned by `enqueue_submit` (`u64::MAX` while being
+    /// enqueued under `BUILDING.read`, `0` for fence-only signals).
+    seq: u64,
     writes: Vec<(u64, Written, usize)>,
+    /// Title-memory virtual address ranges `[start, end)` that `pay()` will
+    /// write on the CPU (`write32`/`write64`/`resolve_queries`,
+    /// `buffer_downloads`, `texbacks`).
+    cpu_ranges: Vec<(usize, usize)>,
     signals: Vec<(usize, u64)>,
 }
 
 static NEXT_PENDING_ID: AtomicU64 = AtomicU64::new(1);
+static PENDING_CPU_WRITE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 static PENDING: Mutex<VecDeque<PendingEntry>> = Mutex::new(VecDeque::new());
 
-fn record_pending(writes: Vec<(u64, Written, usize)>, signals: Vec<(usize, u64)>) -> u64 {
+fn record_pending(
+    writes: Vec<(u64, Written, usize)>,
+    cpu_ranges: Vec<(usize, usize)>,
+    signals: Vec<(usize, u64)>,
+    seq: u64,
+) -> u64 {
     let id = NEXT_PENDING_ID.fetch_add(1, Ordering::Relaxed);
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push_back(PendingEntry { id, writes, signals });
+    let has_cpu = !cpu_ranges.is_empty();
+    let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    p.push_back(PendingEntry { id, seq, writes, cpu_ranges, signals });
+    if has_cpu {
+        PENDING_CPU_WRITE_ENTRIES.fetch_add(1, Ordering::Release);
+    }
     id
+}
+
+fn set_pending_seq(id: u64, seq: u64) {
+    let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = p.iter_mut().rev().find(|e| e.id == id) {
+        entry.seq = seq;
+    }
 }
 
 fn finish_pending(ids: &[u64]) {
@@ -82,7 +111,55 @@ fn finish_pending(ids: &[u64]) {
         return;
     }
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    p.retain(|e| !ids.contains(&e.id));
+    let mut removed_cpu = 0usize;
+    p.retain(|e| {
+        if ids.contains(&e.id) {
+            if !e.cpu_ranges.is_empty() {
+                removed_cpu += 1;
+            }
+            false
+        } else {
+            true
+        }
+    });
+    if removed_cpu != 0 {
+        PENDING_CPU_WRITE_ENTRIES.fetch_sub(removed_cpu, Ordering::Release);
+    }
+}
+
+/// Whether any submitted batch currently has an unpaid CPU write targeting
+/// title memory (lock-free fast path for `memory::unwrap*`).
+pub(crate) fn has_pending_cpu_writes() -> bool {
+    PENDING_CPU_WRITE_ENTRIES.load(Ordering::Acquire) != 0
+}
+
+/// Highest submission token with an unpaid CPU write (`write32`/`write64`/
+/// `resolve_queries`, `buffer_downloads`, or `texbacks`) targeting any address
+/// in `intervals`, or `None` if no pending CPU write overlaps `intervals`.
+pub(crate) fn pending_cpu_write_token(intervals: &[(usize, usize)]) -> Option<u64> {
+    if intervals.is_empty() || PENDING_CPU_WRITE_ENTRIES.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut max_seq = 0u64;
+    for entry in p.iter() {
+        if entry.cpu_ranges.is_empty() {
+            continue;
+        }
+        let overlaps = entry
+            .cpu_ranges
+            .iter()
+            .any(|&(r0, r1)| intervals.iter().any(|&(s, e)| r0 < e && s < r1));
+        if overlaps {
+            let seq = if entry.seq == u64::MAX {
+                ENQUEUED_SEQ.load(Ordering::Acquire)
+            } else {
+                entry.seq
+            };
+            max_seq = max_seq.max(seq);
+        }
+    }
+    (max_seq != 0).then_some(max_seq)
 }
 
 fn pending_leaves_check(wait: &crate::hold::ValueWait) -> Option<Option<bool>> {
@@ -152,6 +229,9 @@ enum SubmitJob {
 static ENQUEUED_SEQ: AtomicU64 = AtomicU64::new(0);
 static COMMITTED_SEQ: AtomicU64 = AtomicU64::new(0);
 static FINISHED_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Highest submission token whose GPU work AND CPU `pay()` obligations
+/// (`finish_downloads`, `texbacks`, `owed.writes`, `signals`) have completed.
+static PAID_SEQ: AtomicU64 = AtomicU64::new(0);
 static COMMITTED_MAP: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
 
 fn record_committed_token(seq: u64, serial: u64) {
@@ -195,6 +275,25 @@ pub(crate) fn token_finished(token: u64) -> bool {
     FINISHED_SEQ.load(Ordering::Acquire) >= token
 }
 
+/// Whether all GPU work AND CPU `pay()` obligations covered by `token` have completed.
+pub(crate) fn token_paid(token: u64) -> bool {
+    token == 0 || PAID_SEQ.load(Ordering::Acquire) >= token
+}
+
+/// Ensures any GPU-completed CPU `pay()` obligations up through `token` have
+/// finished executing on the CPU before returning.
+pub(crate) fn wait_paid(token: u64) {
+    if token_paid(token) {
+        return;
+    }
+    if COMMITTED_SEQ.load(Ordering::Acquire) < token {
+        flush_submits();
+    }
+    if !token_paid(token) {
+        complete();
+    }
+}
+
 /// Resolves `token` to the Metal command-buffer serial that must complete before
 /// all work up to `token` is done, flushing the submit queue only if `token` has
 /// not yet been committed. Returns `None` if already finished.
@@ -216,6 +315,12 @@ struct CompletionState {
     /// By serial, in order.
     owed: VecDeque<(u64, Owed)>,
     last: u64,
+    /// True while a thread has popped entries from `owed` (or took the
+    /// immediate-pay fast path) and is executing `pay()` / `fence::set` outside
+    /// `COMPLETION`. Serializes FIFO completion so later fences and batches
+    /// never overtake earlier CPU writes.
+    paying: bool,
+    paid_seq: u64,
 }
 
 static STATE: Mutex<State> = Mutex::new(State { refreshed: u64::MAX, held: Held::new() });
@@ -223,9 +328,12 @@ static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
 static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
 static PRESENT_CV: Condvar = Condvar::new();
-static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState { owed: VecDeque::new(), last: 0 });
+static COMPLETION: Mutex<CompletionState> =
+    Mutex::new(CompletionState { owed: VecDeque::new(), last: 0, paying: false, paid_seq: 0 });
 /// Wakes the completion thread when something is owed, or work stays held.
 static OWING: Condvar = Condvar::new();
+/// Wakes threads waiting for an in-flight `pay()` to finish.
+static PAID_CV: Condvar = Condvar::new();
 static STREAM_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 /// While work stays held, the completion thread tests it again this often: a
@@ -340,17 +448,19 @@ fn read(address: u64, bytes: u8) -> Option<u64> {
     crate::host::read_into(address as *const u8, &mut b[..usize::from(bytes)]).then(|| u64::from_le_bytes(b))
 }
 
-fn enqueue_submit(mut job: SubmitJob) {
+fn enqueue_submit(mut job: SubmitJob) -> u64 {
     workers();
     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
-    match &mut job {
+    let assigned = match &mut job {
         SubmitJob::Batch { seq, .. } | SubmitJob::Uploads { seq, .. } => {
             *seq = ENQUEUED_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+            *seq
         }
-        _ => {}
-    }
+        _ => 0,
+    };
     q.push_back(job);
     SUBMIT_CV.notify_one();
+    assigned
 }
 
 /// Enqueues a GPU texture-to-texture blit in strict FIFO order ahead of later
@@ -383,23 +493,60 @@ pub(crate) fn flush_submits() {
     }
 }
 
-/// Pays what every finished serial owes outside any queue lock; returns whether
-/// anything was finished.
+/// RAII guard that releases `COMPLETION.paying`, advances `PAID_SEQ`, and wakes
+/// any waiters even if a panic unwinds while paying.
+struct PayingGuard(u64);
+
+impl Drop for PayingGuard {
+    fn drop(&mut self) {
+        let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0 > c.paid_seq {
+            c.paid_seq = self.0;
+        }
+        if c.owed.is_empty() {
+            let fin = FINISHED_SEQ.load(Ordering::Acquire);
+            if fin > c.paid_seq {
+                c.paid_seq = fin;
+            }
+        }
+        PAID_SEQ.fetch_max(c.paid_seq, Ordering::Release);
+        c.paying = false;
+        PAID_CV.notify_all();
+    }
+}
+
+/// Pays what every finished serial owes outside any queue lock, serialized in
+/// strict FIFO order; returns whether anything was finished.
 fn complete() -> bool {
     let Some(m) = super::metal() else { return false };
     advance_finished_tokens();
-    let done = m.completed();
-    let finished: Vec<Owed> = {
+    let (finished, max_seq) = {
         let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        while c.owed.front().is_some_and(|(serial, _)| *serial <= done) {
-            out.push(c.owed.pop_front().unwrap().1);
+        while c.paying {
+            c = PAID_CV.wait(c).unwrap_or_else(|e| e.into_inner());
         }
-        out
+        let done = m.completed();
+        let mut out = Vec::new();
+        let mut max_seq = 0u64;
+        while c.owed.front().is_some_and(|(serial, _)| *serial <= done) {
+            let entry = c.owed.pop_front().unwrap().1;
+            max_seq = max_seq.max(entry.max_seq);
+            out.push(entry);
+        }
+        if out.is_empty() {
+            if c.owed.is_empty() {
+                let fin = FINISHED_SEQ.load(Ordering::Acquire);
+                if fin > c.paid_seq {
+                    c.paid_seq = fin;
+                    PAID_SEQ.fetch_max(c.paid_seq, Ordering::Release);
+                }
+            }
+            return false;
+        }
+        c.paying = true;
+        (out, max_seq)
     };
-    if finished.is_empty() {
-        return false;
-    }
+    let _paying = PayingGuard(max_seq);
     for owed in finished {
         pay(owed);
     }
@@ -571,11 +718,28 @@ fn pump(s: &mut State) -> u32 {
             }
             o.segments.push(segment);
         }
-        if !o.writes.is_empty() {
-            let pid = record_pending(o.writes.clone(), Vec::new());
-            o.pending_ids.push(pid);
+        let mut cpu_ranges: Vec<(usize, usize)> = Vec::new();
+        for &(at, _, bytes) in &o.writes {
+            let start = at as usize;
+            let end = start.saturating_add(bytes);
+            if end > start {
+                cpu_ranges.push((start, end));
+            }
         }
-        enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o, is_compute });
+        for seg in &o.segments {
+            seg.cpu_write_ranges(&mut cpu_ranges);
+        }
+        let pid = if !o.writes.is_empty() || !cpu_ranges.is_empty() {
+            let pid = record_pending(o.writes.clone(), cpu_ranges, Vec::new(), u64::MAX);
+            o.pending_ids.push(pid);
+            Some(pid)
+        } else {
+            None
+        };
+        let seq = enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o, is_compute });
+        if let Some(pid) = pid {
+            set_pending_seq(pid, seq);
+        }
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
     // smaller so the GPU wakes up in < 0.7 ms while `macbox metal submit`
@@ -629,7 +793,7 @@ fn pump(s: &mut State) -> u32 {
     let cap = crate::hold::joined::cap();
     let can_join = |piece: &[(SubmittedSegment, bool)], _next: &SubmittedSegment| piece.len() < cap;
     let mut signal = |f: usize, value: u64| {
-        let pending_id = record_pending(Vec::new(), vec![(f, value)]);
+        let pending_id = record_pending(Vec::new(), Vec::new(), vec![(f, value)], 0);
         enqueue_submit(SubmitJob::Signal { fence: f, value, pending_id });
     };
     // Bottom-of-pipe writes come only from finished serials: test again
@@ -876,7 +1040,7 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
         s.held.push(queue as usize, Item::Signal(fence as usize, value));
         pump(&mut s);
     } else {
-        let pending_id = record_pending(Vec::new(), vec![(fence as usize, value)]);
+        let pending_id = record_pending(Vec::new(), Vec::new(), vec![(fence as usize, value)], 0);
         enqueue_submit(SubmitJob::Signal { fence: fence as usize, value, pending_id });
     }
 }
@@ -1103,12 +1267,14 @@ fn workers() {
                     job
                 };
                 match job {
-                    SubmitJob::Batch { seq, words, keep_bytes, owed, is_compute } => {
+                    SubmitJob::Batch { seq, words, keep_bytes, mut owed, is_compute } => {
+                        owed.max_seq = owed.max_seq.max(seq);
                         if words.is_empty() {
                             let (pay_now, last) = {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 let last = c.last;
-                                let p = if can_pay_immediately(&c.owed, m.completed(), last) {
+                                let p = if can_pay_immediately(&c.owed, c.paying, m.completed(), last) {
+                                    c.paying = true;
                                     Some(owed)
                                 } else {
                                     owe(&mut c.owed, last, owed);
@@ -1119,7 +1285,10 @@ fn workers() {
                             };
                             record_committed_token(seq, last);
                             if let Some(owed) = pay_now {
-                                pay(owed);
+                                {
+                                    let _paying = PayingGuard(seq);
+                                    pay(owed);
+                                }
                                 let mut s = state();
                                 pump(&mut s);
                             }
@@ -1144,7 +1313,6 @@ fn workers() {
                                 None
                             }
                         };
-                        let mut owed = owed;
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             let s = match serial {
@@ -1169,13 +1337,16 @@ fn workers() {
                                 Ok(serial) => {
                                     last_submitted = last_submitted.max(serial);
                                     c.last = c.last.max(serial);
-                                    owe(&mut c.owed, serial, Owed { staging, textures, ..Default::default() });
+                                    owe(&mut c.owed, serial, Owed { max_seq: seq, staging, textures, ..Default::default() });
                                     OWING.notify_one();
                                     serial
                                 }
                                 Err(fail) => {
                                     log_submit_failure(stream.sealed(), false, true, fail);
-                                    c.last
+                                    let last = c.last;
+                                    owe(&mut c.owed, last, Owed { max_seq: seq, ..Default::default() });
+                                    OWING.notify_one();
+                                    last
                                 }
                             }
                         };
@@ -1184,7 +1355,8 @@ fn workers() {
                     SubmitJob::Signal { fence, value, pending_id } => {
                         let immediate = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-                            if can_pay_immediately(&c.owed, m.completed(), c.last) {
+                            if can_pay_immediately(&c.owed, c.paying, m.completed(), c.last) {
+                                c.paying = true;
                                 true
                             } else {
                                 let last = c.last;
@@ -1202,6 +1374,7 @@ fn workers() {
                             }
                         };
                         if immediate {
+                            let _paying = PayingGuard(0);
                             crate::fence::set(fence as This, value);
                             finish_pending(&[pending_id]);
                         }
@@ -1270,11 +1443,11 @@ fn step_barrier(any_commands: bool, pending_barrier: &mut bool, need_barrier: bo
     emit
 }
 
-/// Empty batches and fence signals may pay immediately only once both the GPU
-/// has reached `last` and no earlier serial's writes/signals are still queued
-/// in `owed` waiting for the completion thread to pay them.
-fn can_pay_immediately(owed: &VecDeque<(u64, Owed)>, completed: u64, last: u64) -> bool {
-    owed.is_empty() && completed >= last
+/// Empty batches and fence signals may pay immediately only once the GPU has
+/// reached `last`, no earlier serial's writes/signals remain queued in `owed`,
+/// and no thread is currently executing `pay()` for an earlier entry.
+fn can_pay_immediately(owed: &VecDeque<(u64, Owed)>, paying: bool, completed: u64, last: u64) -> bool {
+    !paying && owed.is_empty() && completed >= last
 }
 
 #[cfg(test)]
@@ -1346,16 +1519,144 @@ mod tests {
     #[test]
     fn fifo_completion_waits_while_earlier_owed_entries_remain_unpaid() {
         let mut owed = VecDeque::new();
-        assert!(can_pay_immediately(&owed, 5, 5));
-        assert!(!can_pay_immediately(&owed, 4, 5));
+        assert!(can_pay_immediately(&owed, false, 5, 5));
+        assert!(!can_pay_immediately(&owed, false, 4, 5));
+
+        // While another thread is mid-way through `pay()`, a signal or empty
+        // batch must NOT jump ahead of the in-flight CPU writes.
+        assert!(!can_pay_immediately(&owed, true, 5, 5));
+        assert!(!can_pay_immediately(&owed, true, 99, 5));
 
         // Even once GPU completed >= last, queued unpaid writes/signals must go first.
         owe(&mut owed, 5, Owed { signals: vec![(1, 10)], ..Default::default() });
-        assert!(!can_pay_immediately(&owed, 5, 5));
-        assert!(!can_pay_immediately(&owed, 99, 5));
+        assert!(!can_pay_immediately(&owed, false, 5, 5));
+        assert!(!can_pay_immediately(&owed, false, 99, 5));
 
         owed.pop_front();
-        assert!(can_pay_immediately(&owed, 5, 5));
+        assert!(can_pay_immediately(&owed, false, 5, 5));
+    }
+
+    #[test]
+    fn owed_append_keeps_max_seq() {
+        let mut a = Owed { max_seq: 4, writes: vec![(0x1000, Written::Value(1), 4)], ..Default::default() };
+        let b = Owed { max_seq: 9, signals: vec![(1, 2)], pending_ids: vec![7], ..Default::default() };
+        a.append(b);
+        assert_eq!(a.max_seq, 9);
+        assert_eq!(a.writes.len(), 1);
+        assert_eq!(a.signals, vec![(1, 2)]);
+        assert_eq!(a.pending_ids, vec![7]);
+    }
+
+    #[test]
+    fn pending_cpu_write_token_matches_overlapping_ranges_only() {
+        let pid_a = record_pending(vec![(0x10004, Written::Value(0x200c), 4)], vec![(0x10004, 0x10008)], Vec::new(), 41);
+        let pid_b = record_pending(Vec::new(), vec![(0x30000, 0x31000)], Vec::new(), 42);
+        assert_eq!(pending_cpu_write_token(&[(0x20000, 0x21000)]), None);
+        assert_eq!(pending_cpu_write_token(&[(0x10000, 0x20000)]), Some(41));
+        assert_eq!(pending_cpu_write_token(&[(0x10000, 0x20000), (0x30800, 0x30900)]), Some(42));
+        finish_pending(&[pid_a, pid_b]);
+        assert_eq!(pending_cpu_write_token(&[(0x10000, 0x40000)]), None);
+    }
+
+    #[test]
+    fn remap_cannot_redirect_a_queued_write32_to_the_next_heap_page() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        if super::super::metal().is_none() || !crate::watch::wine_darwin() {
+            println!("SKIPPED remap_cannot_redirect_a_queued_write32_to_the_next_heap_page: requires macOS Metal");
+            return;
+        }
+        const PAGE: usize = 64 << 10;
+        const POINTER: u64 = 0x1234_5678_9abc_def0;
+        const MARKER: u32 = 0x200c;
+        let heap = crate::alias::MetalPhysicalHeap::new(2 * PAGE).unwrap();
+        // SAFETY: private test reservation. Both physical pages outlive the view.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        // SAFETY: the destination is committed and the offsets lie inside the test heap.
+        unsafe {
+            assert!(heap.alias_view(base, 0, PAGE));
+            ((heap.cpu_address() + PAGE) as *mut u64).write(POINTER);
+        }
+        let (handle, offset, gpu) = heap.slice(0);
+        super::super::memory::wrap_slice(base, PAGE, handle, offset, gpu);
+
+        // Pause submission, then enqueue just a bottom-of-pipe write. It never
+        // translates the destination, so the wrap's GPU touch bit stays clear.
+        let pause = Arc::new((Mutex::new(false), Condvar::new()));
+        let guard = pause.0.lock().unwrap();
+        enqueue_submit(SubmitJob::Sync(pause.clone()));
+        let mut segment = crate::list::metal::Segment::default();
+        segment.after.push((base as u64 + 4, Written::Value(u64::from(MARKER)), 4));
+        hold(base, Arc::new(segment));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                super::super::memory::unwrap_deferred_batch(&[(base, PAGE)]);
+                // SAFETY: replace the test view with its second physical page.
+                assert!(unsafe { heap.alias_view(base, PAGE, PAGE) });
+                tx.send(()).unwrap();
+            });
+            // Give a premature remap a chance to finish before the write runs.
+            let _ = rx.recv_timeout(Duration::from_millis(100));
+            drop(guard);
+        });
+        flush_submits();
+        super::super::memory::wait_for_gpu();
+        // SAFETY: the queue has drained and both heap pages are still live.
+        let (old, new) = unsafe {
+            let old = ((heap.cpu_address() + 4) as *const u32).read();
+            let new = (base as *const u64).read();
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+            (old, new)
+        };
+        assert_eq!(new, POINTER, "a late write32 changed the replacement page");
+        assert_eq!(old, MARKER, "the original page must receive the write");
+    }
+
+    #[test]
+    fn fence_signal_waits_while_an_earlier_pay_is_in_flight() {
+        if super::super::metal().is_none() || !crate::watch::wine_darwin() {
+            println!("SKIPPED fence_signal_waits_while_an_earlier_pay_is_in_flight: requires macOS Metal");
+            return;
+        }
+        let mut fence_ptr = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence_ptr),
+            crate::object::S_OK
+        );
+        // Drain any prior work so `m.completed() >= c.last` and `c.owed.is_empty()`.
+        flush_submits();
+        super::super::memory::wait_for_gpu();
+        {
+            let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+            while c.paying {
+                c = PAID_CV.wait(c).unwrap_or_else(|e| e.into_inner());
+            }
+            c.paying = true;
+        }
+        let pending_id = record_pending(Vec::new(), Vec::new(), vec![(fence_ptr as usize, 77)], 0);
+        enqueue_submit(SubmitJob::Signal { fence: fence_ptr as usize, value: 77, pending_id });
+        // Let the submit worker process the Signal job while `paying` is true.
+        flush_submits();
+        assert_eq!(
+            crate::fence::value(fence_ptr),
+            0,
+            "a fence Signal must not jump ahead of an in-flight pay()"
+        );
+        // Release `paying` and let completion drain the queued Signal.
+        {
+            let _guard = PayingGuard(0);
+        }
+        complete();
+        assert_eq!(crate::fence::value(fence_ptr), 77, "queued Signal must fire once pay() finishes");
+        // SAFETY: test-created COM fence released after use.
+        unsafe {
+            let vtbl = *(fence_ptr as *const *const *const ());
+            let release: extern "system" fn(This) -> u32 = std::mem::transmute(*vtbl.add(2));
+            release(fence_ptr);
+        }
     }
 
     #[test]

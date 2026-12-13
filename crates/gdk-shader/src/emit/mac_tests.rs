@@ -140,6 +140,7 @@ const EARLY: Mac = Mac {
     coalesce_read_misses: false,
     fast_fp: false,
     mesh_exact: false,
+    agx_fast_valu: 0,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -316,6 +317,7 @@ const WRITERS: Mac = Mac {
     coalesce_read_misses: false,
     fast_fp: false,
     mesh_exact: false,
+    agx_fast_valu: 0,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

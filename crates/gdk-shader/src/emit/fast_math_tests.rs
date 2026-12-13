@@ -603,3 +603,91 @@ fn med3_with_float_consumer_keeps_nan_guard_unless_inputs_are_finite() {
         "v_max_f32 -> v_rcp_f32 must preserve signed-zero ordering"
     );
 }
+
+#[test]
+fn agx_fast_valu_collapses_minmax_interval_clamps_and_legacy_mul() {
+    let base = Mac {
+        fast_math: true,
+        fast_flush: true,
+        fast_fp: true,
+        ..Mac::default()
+    };
+    let agx1 = Mac {
+        agx_fast_valu: 1,
+        ..base
+    };
+    let agx2 = Mac {
+        agx_fast_valu: 2,
+        ..base
+    };
+    let vop1 = |op: u32, d: u32, s0: u32| 0x7E00_0000 | (d << 17) | (op << 9) | s0;
+
+    // 1. Two-step interval clamp `v1 = max(v1, 0.0); v1 = min(v1, 1.0)` followed by
+    //    `v2 = max(v2, -2.0); v2 = min(v2, 2.0)` proves both `v1` and `v2` finite,
+    //    so `v_mul_legacy_f32 v3, v1, v2` consumed by float ALU (`v_add_f32`) collapses
+    //    to a single `fmul` without zero tests, while a sign-bit/raw-store consumer
+    //    retains the `+0.0` override so `-0.0` never leaks into bit manipulation.
+    let clamped_legacy_mul = [
+        vop2(V_MAX_F32, 1, ZERO, 1), // v1 = max(0.0, v1)
+        vop2(V_MIN_F32, 1, 242, 1),  // v1 = min(1.0, v1)
+        vop2(V_MAX_F32, 2, 245, 2),  // v2 = max(-2.0, v2)
+        vop2(V_MIN_F32, 2, 244, 2),  // v2 = min(2.0, v2)
+        vop2(V_MUL_LEGACY_F32, 3, vg(1), 2),
+        vop2(0x03, 0, vg(3), 1),     // v0 = v3 + v1 (float-only consumer of v3)
+    ];
+    let base_clamped = lowered(&clamped_legacy_mul, base);
+    let agx1_clamped = lowered(&clamped_legacy_mul, agx1);
+    let agx2_clamped = lowered(&clamped_legacy_mul, agx2);
+    assert!(
+        agx1_clamped.shape.instructions + 3 <= base_clamped.shape.instructions,
+        "agx_fast_valu=1 must collapse float-consumed interval-clamped legacy_mul: base={} agx1={}",
+        base_clamped.shape.instructions,
+        agx1_clamped.shape.instructions,
+    );
+    assert_eq!(
+        agx1_clamped.shape.instructions, agx2_clamped.shape.instructions,
+        "interval-clamped legacy_mul in mode 1 must already be a single fmul like mode 2"
+    );
+
+    let clamped_sign_bit = [
+        vop2(V_MAX_F32, 1, ZERO, 1),
+        vop2(V_MIN_F32, 1, 242, 1),
+        vop2(V_MAX_F32, 2, 245, 2),
+        vop2(V_MIN_F32, 2, 244, 2),
+        vop2(V_MUL_LEGACY_F32, 0, vg(1), 2), // directly stored to raw buffer (non-float consumer)
+    ];
+    let agx1_sign_safe = lowered(&clamped_sign_bit, agx1);
+    assert!(
+        agx1_sign_safe.shape.instructions > agx1_clamped.shape.instructions,
+        "raw-stored / bit-inspected legacy_mul with signed operand must keep +0.0 guard: safe={} float_only={}",
+        agx1_sign_safe.shape.instructions,
+        agx1_clamped.shape.instructions,
+    );
+
+    // 2. Mode 2 collapses float-consumed unclamped `v_mul_legacy_f32`, while keeping
+    //    zero-override guards when an operand comes from `v_rsq_f32` (`0x2E`).
+    let plain_legacy_mul = [
+        vop2(V_MUL_LEGACY_F32, 3, vg(1), 2),
+        vop2(0x03, 0, vg(3), 1),
+    ];
+    let agx1_plain = lowered(&plain_legacy_mul, agx1);
+    let agx2_plain = lowered(&plain_legacy_mul, agx2);
+    assert!(
+        agx2_plain.shape.instructions < agx1_plain.shape.instructions,
+        "agx_fast_valu=2 must collapse float-consumed non-cone legacy_mul: agx1={} agx2={}",
+        agx1_plain.shape.instructions,
+        agx2_plain.shape.instructions,
+    );
+
+    let rsq_legacy_mul = [
+        vop1(0x2E, 2, vg(2)), // v2 = rsqrt(v2)
+        vop2(V_MUL_LEGACY_F32, 3, vg(1), 2),
+        vop2(0x03, 0, vg(3), 1),
+    ];
+    let agx1_rsq = lowered(&rsq_legacy_mul, agx1);
+    let agx2_rsq = lowered(&rsq_legacy_mul, agx2);
+    assert_eq!(
+        agx2_rsq.shape.instructions, agx1_rsq.shape.instructions,
+        "agx_fast_valu=2 must preserve 0*Inf guard on rsqrt consumer"
+    );
+}

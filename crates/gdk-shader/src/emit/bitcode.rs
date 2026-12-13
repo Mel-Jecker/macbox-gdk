@@ -427,6 +427,73 @@ impl Module {
         }
     }
 
+    /// Raw IEEE-754 bits of a constant `f32` (either a `Const::Float` or a
+    /// bitcast of a 32-bit integer constant).
+    pub fn f32_bits(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            V::Inst(idx) => match self.insts[idx as usize].op {
+                Op::Cast(Cast::Bitcast, inner)
+                    if matches!(self.types[self.insts[idx as usize].ty.0 as usize], TypeDef::Float) =>
+                {
+                    self.int_value(inner).map(|k| k as u32)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `v` may carry `±Inf` or `NaN` from a non-finite producer
+    /// (`fdiv`, `exp2`, `log2`, `sqrt`, `rsqrt`) or a non-finite constant
+    /// within `depth` SSA hops (including phis, selects, and bitcasts).
+    pub fn may_be_non_finite_cone(&self, v: V, depth: u32) -> bool {
+        const EXP: u32 = 0x7F80_0000;
+        if let Some(bits) = self.f32_bits(v) {
+            return (bits & EXP) == EXP;
+        }
+        if let Some(bits) = self.int_value(v) {
+            return ((bits as u32) & EXP) == EXP;
+        }
+        let V::Inst(i) = v else {
+            return false;
+        };
+        let inst = &self.insts[i as usize];
+        match &inst.op {
+            Op::Bin(Bin::SDiv, _, _) => {
+                matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+            }
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                name.starts_with("dx.op.unary.")
+                    && args
+                        .first()
+                        .and_then(|&op| self.int_value(op))
+                        .is_some_and(|op| matches!(op, 21 | 23 | 24 | 25))
+            }
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
+                if depth > 0 && matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
+            {
+                self.may_be_non_finite_cone(*a, depth - 1)
+                    || self.may_be_non_finite_cone(*b, depth - 1)
+            }
+            Op::Select(_, t, f) if depth > 0 => {
+                self.may_be_non_finite_cone(*t, depth - 1)
+                    || self.may_be_non_finite_cone(*f, depth - 1)
+            }
+            Op::Cast(Cast::Bitcast, inner) if depth > 0 => {
+                self.may_be_non_finite_cone(*inner, depth - 1)
+            }
+            Op::Phi(inc) if depth > 0 => inc
+                .iter()
+                .any(|&(arg, _)| self.may_be_non_finite_cone(arg, depth - 1)),
+            _ => false,
+        }
+    }
+
     /// Marks instruction `v` as strictly IEEE-exact (exempt from fast-math
     /// flags and FMA contraction).
     pub fn mark_strict_fp(&mut self, v: V) {

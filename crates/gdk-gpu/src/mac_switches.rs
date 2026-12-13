@@ -723,6 +723,36 @@ pub(crate) fn fast_fp() -> bool {
     })
 }
 
+/// Apple Silicon AGX VALU lowering mode (`gdk_shader::emit::Options::agx_fast_valu`):
+/// opt-in (`0` by default) until the in-world compute GPU regression observed
+/// with mode `1` is isolated (`MACBOX_AGX_FAST_VALU=1` enables it; `2` also
+/// lowers `v_mul_legacy_f32` without zero guards outside non-finite producer
+/// cones).
+pub(crate) fn agx_fast_valu() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if !fast_fp() {
+            return 0;
+        }
+        let mode = match std::env::var("MACBOX_AGX_FAST_VALU")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(
+                mode,
+                "agx_fast_valu on: AGX hardware DAZ/FTZ + nsz VALU lowering and interval finiteness tracking"
+            );
+        }
+        mode
+    })
+}
+
 /// Exact dynamic mesh output counts (`gdk_shader::emit::Options::mesh_exact`):
 /// on by default on native Metal (`MACBOX_MESH_EXACT=0` disables it).
 pub(crate) fn mesh_exact() -> bool {

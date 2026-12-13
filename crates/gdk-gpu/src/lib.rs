@@ -389,8 +389,8 @@ pub use physical_runs::gpu_mode as physical_gpu_mode;
 pub use memory_kinds::{on as memory_kinds, region as memory_kind_region};
 #[cfg(windows)]
 pub use watch::{
-    Writing as KernelWrite, fault_tracking, native_arm64_wine, rosetta, stores_need_patching,
-    title_memory_aliased, title_memory_aliased_many, title_memory_remapped,
+    Writing as KernelWrite, crossarch, fault_tracking, native_arm64_wine, rosetta,
+    stores_need_patching, title_memory_aliased, title_memory_aliased_many, title_memory_remapped,
     title_memory_written_pages, wine_darwin, writing as kernel_will_write,
 };
 
@@ -402,6 +402,17 @@ pub use watch::{
 pub(crate) fn under_wine() -> bool {
     static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINE.get_or_init(shader_cache::under_wine)
+}
+
+/// [`shader_cache::runtime_options`], computed once per process. Every option
+/// is fixed by process environment and Wine detection; caching it here avoids
+/// calling [`shader_cache::under_wine`] (which acquires Wine's loader lock) on
+/// every shader translation across concurrent pipeline workers without changing
+/// `shader_cache.rs` and invalidating existing shader caches.
+#[cfg(windows)]
+pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
+    static OPTIONS: std::sync::OnceLock<gdk_shader::emit::Options> = std::sync::OnceLock::new();
+    *OPTIONS.get_or_init(shader_cache::runtime_options)
 }
 
 /// A whole file, read without asking for its size or other metadata.

@@ -392,7 +392,7 @@ impl Lower<'_> {
             None => false,
         };
 
-        if !self.paired {
+        if !self.paired || self.x.mac.agx_fast_valu != 0 {
             let key = self.s.m.memory_page_key(lo, hi);
             let depth = self.mem_cache.guard_frames.len();
 
@@ -441,9 +441,16 @@ impl Lower<'_> {
 
             // 2. Search dominating depth-0 spine entries (most-recent/deepest first
             //    so derived entries carrying newly cached handles or write marks win).
+            //    In paired wave64 mode, restrict spine hits to the same IR block so
+            //    cached view/start/handle registers never stretch across loop headers.
             let hit_idx = self.mem_cache.entries.get(&key).and_then(|list| {
-                list.iter()
-                    .rposition(|e| self.mem_cache.dominates(e.ir_block, cur_ir))
+                list.iter().rposition(|e| {
+                    if self.paired {
+                        e.ir_block == cur_ir
+                    } else {
+                        self.mem_cache.dominates(e.ir_block, cur_ir)
+                    }
+                })
             });
             if let Some(idx) = hit_idx {
                 let mut e = self.mem_cache.entries[&key][idx];

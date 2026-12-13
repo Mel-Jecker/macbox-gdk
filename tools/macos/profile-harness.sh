@@ -441,7 +441,7 @@ cleanup() {
         kill -TERM "$RUN_PID" 2>/dev/null || true
         # Give macbox_metal teardown time to drain and end residency cleanly so
         # AGXDeviceUserClient is not left wedged in ?E by a premature SIGKILL.
-        for _ in 1 2 3 4 5 6 7 8 9 10; do
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
             kill -0 "$RUN_PID" 2>/dev/null || break
             sleep 1
         done
@@ -486,12 +486,14 @@ trap cleanup EXIT INT TERM
                 echo "=== T=${t}s $(date -Iseconds) pid=$GDK_PID ==="
                 footprint -p "$GDK_PID" 2>/dev/null | head -n 35 || true
             } >> "$OUT/footprint.log"
-            if [ "$sampled1" -eq 0 ] && [ "$t" -ge 50 ]; then
-                sampled1=1
-                sample "$GDK_PID" 3 -file "$OUT/sample-1.txt" >/dev/null 2>&1 || true
-            elif [ "$sampled2" -eq 0 ] && [ "$t" -ge 100 ]; then
-                sampled2=1
-                sample "$GDK_PID" 3 -file "$OUT/sample-2.txt" >/dev/null 2>&1 || true
+            if [ "${MACBOX_PROFILE_SAMPLE:-0}" = "1" ]; then
+                if [ "$sampled1" -eq 0 ] && [ "$t" -ge 50 ]; then
+                    sampled1=1
+                    sample "$GDK_PID" 3 -file "$OUT/sample-1.txt" >/dev/null 2>&1 || true
+                elif [ "$sampled2" -eq 0 ] && [ "$t" -ge 100 ]; then
+                    sampled2=1
+                    sample "$GDK_PID" 3 -file "$OUT/sample-2.txt" >/dev/null 2>&1 || true
+                fi
             fi
         fi
     done

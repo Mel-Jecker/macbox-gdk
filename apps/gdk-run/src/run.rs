@@ -81,7 +81,10 @@ pub fn run(
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     println!("build          {hash}");
     if gdk_gpu::native_arm64_wine() {
-        println!("wine host      native arm64");
+        println!(
+            "wine host      native arm64 ({})",
+            if gdk_gpu::crossarch() { "CrossArch" } else { "FEX" }
+        );
     }
     // Rosetta cannot resume masked vector stores when they fault partway.
     let masked = gdk_loader::masked::masked_stores(&prepared.info, &original);
@@ -114,13 +117,14 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
-    // clwb faults under Rosetta, an exception per write-back loop.
-    // `MACBOX_NOP_CLWB=0` turns it off and `1` turns it on elsewhere.
+    // clwb faults under Rosetta and CrossArchitecture.framework, an exception
+    // per write-back loop. `MACBOX_NOP_CLWB=0` turns it off and `1` turns it on
+    // elsewhere.
     #[cfg(windows)]
     if match std::env::var("MACBOX_NOP_CLWB").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
-        _ => gdk_gpu::rosetta(),
+        _ => gdk_gpu::rosetta() || gdk_gpu::crossarch(),
     } {
         println!(
             "clwb loops     {} made NOPs",
@@ -355,13 +359,24 @@ fn install_console_ctrl_shutdown() {
             handler: Option<unsafe extern "system" fn(u32) -> i32>,
             add: i32,
         ) -> i32;
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
     }
     unsafe extern "system" fn on_ctrl(_ctrl_type: u32) -> i32 {
         gdk_gpu::shutdown();
-        0
+        // Terminate immediately after clean GPU teardown: returning FALSE (0)
+        // under Wine lets multi-threaded titles keep submitting frames after
+        // residency teardown until `wineserver -k` sends SIGKILL, which can
+        // wedge AGXDeviceUserClient in kernel `?E`.
+        // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process
+        // and `gdk_gpu::shutdown()` has already drained and ended Metal residency.
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
+        }
+        1
     }
     // SAFETY: registers a process-wide console control handler that runs
-    // idempotent GPU teardown and returns FALSE (0) to let default exit proceed.
+    // idempotent GPU teardown and terminates the process cleanly.
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(on_ctrl), 1);
     }

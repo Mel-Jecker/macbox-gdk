@@ -3505,19 +3505,17 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
         }
     };
     let dxgi = desc.map_or(0, |d| d[0]);
-    // Defer `MTLTexture` allocation for SRV/UAV descriptors of unwritten
-    // render/depth/UAV targets (`MACBOX_LAZY_TARGETS=1`, default on). Until a
-    // writer (`OMSetRenderTargets`, `Clear*`, `CopyTextureRegion`, or a UAV
-    // state barrier) actually touches the target, binding a dimension-matched
-    // null stand-in avoids allocating ~1.5-2.2 GiB of unused targets up front;
-    // `wake_lazy_target` re-syncs all waiting slots the instant the target is
-    // materialized.
-    if crate::metal::texture::lazy_targets_enabled()
+    // Defer `MTLTexture` allocation for read-only SRVs of unwritten render/depth/UAV
+    // targets (`MACBOX_LAZY_TARGETS=1`, default on). Keep UAVs eager because
+    // compute shaders can write bindless UAV slots without an explicit UAV state
+    // barrier (see #265).
+    if !unordered
+        && crate::metal::texture::lazy_targets_enabled()
         && let Some((mem, rd)) = crate::resource::texture_memory(resource)
         && crate::metal::texture::is_target_desc(&rd)
         && crate::metal::texture::existing_for_srv(resource, dxgi).is_none()
     {
-        let fallback = null_view(desc, unordered);
+        let fallback = null_view(desc, false);
         meta.lazy_target_mem = mem as usize;
         meta.null_view = fallback.view;
         return Some(fallback);

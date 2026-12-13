@@ -30,6 +30,9 @@ Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags 
 Console & Backend:
   --console <series-s|series-x>   Emulated console profile (default: series-x, or preset)
   --gpu <metal|d3d12>             GPU backend (default: metal)
+  --arm64 | --no-arm64            Use native ARM64 Wine 12 + ARM64EC instead of Rosetta CrossOver Wine
+                                  (MACBOX_WINE_ARM64; see docs/macos-arm64.md)
+  --arm64ec | --no-arm64ec        Toggle native ARM64EC gdk-run.exe under ARM64 Wine (MACBOX_ARM64EC)
   --no-execute                    Pass to gdk-run without --execute
 
 Display & Upscaling:
@@ -169,6 +172,8 @@ EXECUTE=1
 DRY_RUN=0
 
 ENV_GPU=""
+ENV_WINE_ARM64=""
+ENV_ARM64EC=""
 ENV_WINDOW=""
 ENV_FULLSCREEN=""
 ENV_RETINA=""
@@ -241,7 +246,7 @@ apply_preset() {
             CONSOLE="series-s"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1280x720"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
-            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "128"
             preset_val ENV_FG MACBOX_METALFX_FG "0"
@@ -264,7 +269,7 @@ apply_preset() {
             CONSOLE="series-s"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1280x720"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
-            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "256"
             preset_val ENV_FG MACBOX_METALFX_FG "1"
@@ -282,7 +287,7 @@ apply_preset() {
             preset_val ENV_FULLSCREEN MACBOX_FULLSCREEN "1"
             preset_val ENV_DRAWABLE_MAX MACBOX_DRAWABLE_MAX "1920x1080"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
-            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             if [ "$DETECTED_GIB" -gt 0 ] && [ "$DETECTED_GIB" -le 18 ]; then
                 preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "128"
@@ -317,7 +322,7 @@ apply_preset() {
             CONSOLE="series-s"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1600x900"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
-            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "0"
             preset_val ENV_FG MACBOX_METALFX_FG "1"
@@ -328,7 +333,7 @@ apply_preset() {
             CONSOLE="series-x"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1920x1080"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
-            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "0"
             preset_val ENV_FG MACBOX_METALFX_FG "1"
@@ -343,7 +348,7 @@ apply_preset() {
             CONSOLE="series-s"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1280x720"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
-            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "256"
             preset_val ENV_FG MACBOX_METALFX_FG "0"
@@ -445,6 +450,14 @@ while [ $# -gt 0 ]; do
             require_val "$@"; ENV_GPU="$2"; shift 2 ;;
         --gpu=*)
             ENV_GPU="${1#*=}"; shift ;;
+        --arm64)
+            ENV_WINE_ARM64="1"; shift ;;
+        --no-arm64)
+            ENV_WINE_ARM64="0"; shift ;;
+        --arm64ec)
+            ENV_ARM64EC="1"; shift ;;
+        --no-arm64ec)
+            ENV_ARM64EC="0"; shift ;;
         --execute)
             EXECUTE=1; shift ;;
         --no-execute)
@@ -661,6 +674,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 export_if_set MACBOX_GPU "$ENV_GPU"
+export_if_set MACBOX_WINE_ARM64 "$ENV_WINE_ARM64"
+export_if_set MACBOX_ARM64EC "$ENV_ARM64EC"
 export_if_set MACBOX_WINDOW_MAX "$ENV_WINDOW"
 export_if_set MACBOX_FULLSCREEN "$ENV_FULLSCREEN"
 export_if_set MACBOX_METAL_RETINA "$ENV_RETINA"

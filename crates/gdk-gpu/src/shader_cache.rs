@@ -746,6 +746,15 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    let key = if options.fast_fp && options.agx_fast_valu != 0 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"agx fast valu v2");
+        h.update(&[options.agx_fast_valu]);
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.mesh_exact {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -867,6 +876,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         halves_coalesce: crate::mac_switches::halves_coalesce(),
         fast_fp: crate::mac_switches::fast_fp(),
         mesh_exact: crate::mac_switches::mesh_exact(),
+        agx_fast_valu: crate::mac_switches::agx_fast_valu(),
     }
 }
 
@@ -1590,10 +1600,16 @@ mod tests {
         let fp = gdk_shader::emit::Options { fast_fp: true, ..off };
         let me = gdk_shader::emit::Options { mesh_exact: true, ..off };
         let both = gdk_shader::emit::Options { fast_fp: true, mesh_exact: true, ..off };
+        let valu1 = gdk_shader::emit::Options { fast_fp: true, agx_fast_valu: 1, ..off };
+        let valu2 = gdk_shader::emit::Options { fast_fp: true, agx_fast_valu: 2, ..off };
+        let valu_without_fp = gdk_shader::emit::Options { fast_fp: false, agx_fast_valu: 1, ..off };
         assert_ne!(translation_build(off), translation_build(fp));
         assert_ne!(translation_build(off), translation_build(me));
         assert_ne!(translation_build(fp), translation_build(both));
         assert_ne!(translation_build(me), translation_build(both));
+        assert_ne!(translation_build(fp), translation_build(valu1));
+        assert_ne!(translation_build(valu1), translation_build(valu2));
+        assert_eq!(translation_build(off), translation_build(valu_without_fp));
     }
 
     #[test]

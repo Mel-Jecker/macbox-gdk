@@ -38,11 +38,39 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 ./macbox.sh --preset low-ram /path/to/your/title/executable.exe
 ./macbox.sh --preset balanced --no-fg --data-dir /path/to/data /path/to/your/title/executable.exe
 
+# Optional: run with native ARM64 Wine 12 + ARM64EC (zero Rosetta; see section below)
+./macbox.sh --arm64 /path/to/your/title/executable.exe
+
 # Full flag reference
 ./macbox.sh --help
 ```
 
 *(You can still invoke `tools/macos/run.sh` directly with `MACBOX_*` environment variables if you prefer.)*
+
+### Optional: Native ARM64 Wine 12 + ARM64EC (FEX or Apple CrossArchitecture — Zero Rosetta)
+
+On **macOS 27+**, MacBox can also run `gdk-run.exe` natively as an **ARM64EC** binary inside upstream **ARM64 Wine 12** using either **FEX (`hadron-plus-perf`)** or Apple's **`CrossArchitecture.framework` (`libcrossarchitecture.dll`)** for x86-64 title code — removing Rosetta 2 completely. Using `CrossArchitecture.framework` instead of FEX requires **Apple Game Porting Toolkit 4.0 beta 4+** (see `docs/macos-arm64.md` for staging and Wine registry setup).
+
+High-level setup (see **[`docs/macos-arm64.md`](docs/macos-arm64.md)** for full step-by-step instructions, signing profile setup, and troubleshooting):
+
+```bash
+# 1. Install standalone Apple Metal Shader Converter (arm64/universal -> /usr/local/lib/libmetalirconverter.dylib)
+#    and extract llvm-mingw (ucrt-macos-universal) into target/llvm-mingw.
+
+# 2. Build signed ARM64 Wine 12 + FEX (patches in tools/macos/patches-wine12/ also unlock CrossArchitecture.framework):
+WINE_SIGNING_IDENTITY="Apple Development: Your Name (TEAMID)" \
+WINE_BUNDLE_ID="com.example.macbox.wine" \
+WINE_PROVISIONING_PROFILE="$HOME/.config/macbox-macos/wine-arm64.provisionprofile" \
+  tools/macos/build-wine-arm64.sh
+
+# 3. Build the ARM64 Metal bridge and fetch the cached ARM64EC SDK:
+MACBOX_BRIDGE_ARCH=arm64 sh tools/macos/metal-bridge.sh \
+  target/metal target/llvm-mingw/bin/arm64ec-w64-mingw32-clang
+tools/macos/fetch-arm64ec-sdk.sh
+
+# 4. Launch with native ARM64 Wine 12 + ARM64EC:
+./macbox.sh --arm64 /path/to/your/title/executable.exe
+```
 
 > **Tip — Local SSD & pre-warming:** Keep title packages, caches, and save data outside this repository (the runtime rejects paths inside the source tree) and on a **local SSD** rather than a network share (streaming titles rely heavily on random DirectStorage IOPS). To avoid first-run shader compile stutters, you can pre-warm pipelines into your local cache beforehand:
 > ```bash
@@ -73,7 +101,7 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 | `MACBOX_GPU` | `metal`, `d3d12` | `metal` | GPU backend. **`metal`** is the native Apple Silicon backend (fastest & most complete); `d3d12` falls back to D3DMetal for A/B debugging. |
 | `MACBOX_WINDOW_MAX` | `WxH` (e.g. `1280x720`, `1920x1080`) | unset | Caps the presentation window size. `1280x720` is a strong balance of clarity and GPU cost. |
 | `MACBOX_METAL_RETINA` | `0`, `1` | `0` | `1` renders the present layer at 2× Retina scale (e.g. `2560x1440` for a `1280x720` window); **`0`** keeps 1× scale for lower presentation/memory cost. |
-| `MACBOX_METAL_RT_COMPRESS` | `0`, `1` | `0` | **`1`** omits speculative `ShaderWrite` usage on pure render targets so Apple Silicon enables lossless GPU render-target bandwidth compression. Recommended. |
+| `MACBOX_METAL_RT_COMPRESS` | `0`, `1` | `0` | Opt-in. **`1`** omits speculative `ShaderWrite` usage on pure render targets for lossless render-target compression. It has caused broken rendering (#120), so leave it at `0` unless you are testing it. |
 | `MACBOX_METAL_MAX_TEX_DIM` | `0`, `256`, `512`, `1024` | `512` | Caps maximum dimension of streamed compressed mipmapped textures (`0` = uncapped). Use **`256`** on 16–24 GiB Macs to save ~1–2 GiB VRAM and reduce memory pressure; `512`–`1024` on 32 GiB+ Macs. |
 | `MACBOX_FIDELITYFX_METALFX` | `temporal`, `spatial`, `bilinear`, `0` | `temporal` | Replaces console FSR/FidelityFX upscaling with native Apple MetalFX (`temporal` = `MTLFXTemporalScaler`, best quality/speed; `spatial` = fallback if temporal shimmers; `0` = disabled). |
 | `MACBOX_METALFX_FG` | `0`, `1` | `0` | Optional MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 15+). Can double displayed FPS, but consumes extra GPU time and adds input latency — if your GPU is already at 95–100%, `0` often feels smoother. |
@@ -123,28 +151,28 @@ Most of these are **already set to their optimal values in `tools/macos/run.sh`*
 
 ```bash
 # 16 GiB Apple Silicon Mac (lowest RAM footprint; run.sh also auto-applies these on <=16 GiB Macs)
-MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
+MACBOX_GPU=metal MACBOX_METAL_RETINA=0 \
 MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=128 MACBOX_METALFX_FG=0 \
   tools/macos/run.sh run --execute --console series-s /path/to/title.exe
 
 # 19–36 GiB Apple Silicon Mac (best balance of stability, RAM, and FPS)
-MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
+MACBOX_GPU=metal MACBOX_METAL_RETINA=0 \
 MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=256 \
   tools/macos/run.sh run --execute --console series-s /path/to/title.exe
 
 # 37–48 GiB Apple Silicon Mac (higher visual fidelity without Series X's larger working set)
-MACBOX_GPU=metal MACBOX_METAL_RT_COMPRESS=1 MACBOX_METALFX_FG=1 \
+MACBOX_GPU=metal MACBOX_METALFX_FG=1 \
 MACBOX_WINDOW_MAX=1600x900 MACBOX_METAL_MAX_TEX_DIM=0 \
   tools/macos/run.sh run --execute --console series-s /path/to/title.exe
 
 # More than 48 GiB Apple Silicon Mac (Series X quality profile)
-MACBOX_GPU=metal MACBOX_METAL_RT_COMPRESS=1 \
+MACBOX_GPU=metal \
 MACBOX_WINDOW_MAX=1920x1080 MACBOX_METAL_MAX_TEX_DIM=1024 \
   tools/macos/run.sh run --execute --console series-x /path/to/title.exe
 
 # Profiling a slow scene (prints GPU pass timings + CPU/memory breakdown)
 MACBOX_GPU=metal MACBOX_LOG=info MACBOX_METAL_STATS=2 \
-MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 MACBOX_WINDOW_MAX=1280x720 \
+MACBOX_METAL_RETINA=0 MACBOX_WINDOW_MAX=1280x720 \
   tools/macos/run.sh run --execute /path/to/title.exe
 ```
 
@@ -224,6 +252,8 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `MACBOX_GPU` | `metal`, `d3d12` | `metal` | Select native Metal backend (`metal`) or D3DMetal (`d3d12`). |
+| `MACBOX_WINE_ARM64` | `0`, `1` | `0` | Use native ARM64 Wine 12 (`target/wine-arm64`) with FEX or Apple `CrossArchitecture.framework` instead of Rosetta CrossOver Wine (`./macbox.sh --arm64`; see `docs/macos-arm64.md`). |
+| `MACBOX_ARM64EC` | `0`, `1` | auto (`1` on ARM64 when SDK present) | Build and run `gdk-run.exe` as a native `arm64ec-pc-windows-msvc` binary under ARM64 Wine (`0` / `--no-arm64ec` forces x86-64 `gdk-run.exe`). |
 | `MACBOX_WINDOW_MAX` | `WxH` | preset | Cap window dimensions (e.g. `1280x720`, `1920x1080`). |
 | `MACBOX_METAL_RETINA` | `0`, `1` | preset | `1` uses 2× Retina backing scale; `0` uses 1× scale. |
 | `MACBOX_DRAWABLE_MAX` | `WxH` | unset | Cap `CAMetalLayer.drawableSize` (e.g. `1920x1080`) while preserving aspect ratio; CoreAnimation hardware-scales to fill windowed or `--fullscreen` displays. |
@@ -253,7 +283,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 |---|---|---|---|
 | `MACBOX_METAL_MAX_TEX_DIM` | `0`, `128`, `256`, `512`, `1024` | preset | Cap max dimension of streamed compressed mipmapped textures (`0` = uncapped). |
 | `MACBOX_METAL_PRESSURE_MIP_CAP` | `0`, `1` | `1` | When `MACBOX_METAL_MAX_TEX_DIM=0` on 16–24 GiB Macs and unified memory enters pressure, dynamically clamp newly streamed compressed textures (`mips > 4`) to 256/512 px to avoid VM swap thrashing. |
-| `MACBOX_METAL_RT_COMPRESS` | `0`, `1` | `1` (preset) | Omit speculative `ShaderWrite` on pure render targets for lossless TBDR compression. |
+| `MACBOX_METAL_RT_COMPRESS` | `0`, `1` | `0` | Opt-in: omit speculative `ShaderWrite` on pure render targets for lossless TBDR compression. Can break rendering (#120). |
 | `MACBOX_METAL_WRITABLE_TEX_HEAPS` | `0`, `1` | `0` | `1` allocates render targets and shader-written textures from the shared texture heaps again. By default each gets an allocation of its own: a heap gives a freed texture's range to the next texture, and a write still bound to the freed one then overwrites the new texture. |
 | `MACBOX_METAL_LAZY_CPU_WRAPS` | `0`, `1` | `0` | `1` defers Metal wiring of CPU-only XMem commits until GPU access (can add traversal stutters). |
 | `MACBOX_METAL_AMORTIZE_VIEW_PRUNE` | `0`, `1` | `1` | Space out placed-texture descriptor cache sweeps to reduce `sync_ms`. |
@@ -290,6 +320,13 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_METAL_HW_RT_SHADERS` | `0`, `1` | `0` | Route eligible RT shader sites to Metal hardware `RayQuery` (requires `MACBOX_METAL_HW_RT=1`). |
 | `MACBOX_METAL_HW_RT_ALL` | `0`, `1` | `0` | Lower all RT sites to opaque hardware `RayQuery` (experimental; heavier GPU cost). |
 | `MACBOX_METAL_FAST_IR` | `nobounds`, `nan`, `0`, `1`, `2`, `3` | `nobounds` | `libmetalirconverter` optimization mode (`nobounds` drops per-load bounds checks while keeping NaN-to-zero; `nan` adds bounds checks). |
+| `MACBOX_METAL_MTL4_COMPILER` | `0`, `1` | `1` (macOS 26+) | Use Metal 4 `MTL4Compiler` and `MTL4PipelineDataSetSerializer`/`MTL4Archive` for pipeline compilation and sharded disk caching (`0` forces Metal 3 `MTLBinaryArchive`). |
+| `MACBOX_METAL_MTL4_FLUSH_BATCH` | `1`..`4096` | `32` | New Metal 4 pipelines per serializer slot before scheduling an async shard flush. |
+| `MACBOX_METAL_REQ_TPG` | `0`, `1` | `1` | Set `requiredThreadsPerThreadgroup` on compute and mesh pipeline descriptors (macOS 26+). |
+| `MACBOX_METAL_FWD_PROGRESS` | `0`, `weak`, `strong` | `0` | Compute pipeline `forwardProgressUsage` hint (macOS 27+). |
+| `MACBOX_METAL_CONTENTION_RELIEF` | `0`, `none`, `weak`, `strong` | `0` | Compute pipeline `contentionRelief` hint (macOS 27+). |
+| `MACBOX_METAL4_CMD` | `0`, `1` | `0` | Opt-in native Metal 4 command encoding (`MTL4CommandQueue`, unified compute+blit encoder, `MTL4ArgumentTable`, and inline `MTL4FXTemporalScaler`/`MTL4FXSpatialScaler`) on macOS 26+. |
+| `MACBOX_MTL4_SYNC_MODE` | `fence`, `queue`, `both` | `fence` | Cross-encoder synchronization mode for `MACBOX_METAL4_CMD=1`. |
 
 ### Shader Translation & Wave64 Lowering
 | Variable | Values | Default | Description |
