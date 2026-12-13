@@ -523,12 +523,14 @@ fn sync_metal_runs(
         let mut push_range = |first: u64, last: u64| {
             if first < last {
                 slots_n += last - first;
-                let mut c = first as u32;
-                let end_u = last as u32;
-                while c < end_u {
-                    let next = (c + 512).min(end_u);
-                    ranges.push((c, next));
-                    c = next;
+                let a = first as u32;
+                let b = last as u32;
+                if let Some((_, prev_b)) = ranges.last_mut()
+                    && *prev_b == a
+                {
+                    *prev_b = b;
+                } else {
+                    ranges.push((a, b));
                 }
             }
         };

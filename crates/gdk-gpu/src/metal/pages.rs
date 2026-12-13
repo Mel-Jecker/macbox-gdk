@@ -231,6 +231,12 @@ static BLOCK_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// `OWNERS` for already-covered pages (called on every mirrored buffer view).
 const COVERED_WORDS: usize = (1 << 24) / 64;
 static COVERED: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+static COVERED_CLEAR_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn covered_clear_epoch() -> u64 {
+    COVERED_CLEAR_EPOCH.load(Ordering::Acquire)
+}
 
 fn covered_bits() -> &'static [AtomicU64] {
     COVERED.get_or_init(|| (0..COVERED_WORDS).map(|_| AtomicU64::new(0)).collect())
@@ -419,6 +425,7 @@ impl Owners {
                     bits[p >> 6].fetch_or(mask, Ordering::Release);
                 } else {
                     bits[p >> 6].fetch_and(!mask, Ordering::Release);
+                    COVERED_CLEAR_EPOCH.fetch_add(1, Ordering::Release);
                     for t in self.live() {
                         t.name(entry, None);
                     }

@@ -496,6 +496,40 @@ impl Module {
                 strict[idx as usize] = true;
             }
         }
+        // Collect `f32 -> i32` bitcasts whose integer bits are actually
+        // inspected (bitwise/integer arithmetic, integer compares, conversions,
+        // or integer outputs) rather than merely carried through untyped i32
+        // VGPR/LDS/buffer slots (`Store`, `Phi`, `Select`, `rawBufferStore`,
+        // `bufferStore`, `textureStore`, `waveReadLane*`, `quadRead*`, or
+        // `Bitcast` back to `f32`).
+        let mut bitcast_inspected = vec![false; self.insts.len()];
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                let inspects = match &inst.op {
+                    Op::Store(..) | Op::Phi(..) | Op::Select(..) => false,
+                    Op::Cast(Cast::Bitcast, _) => false,
+                    Op::Call(f, _) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                        !(short.starts_with("rawBufferStore.")
+                            || short.starts_with("bufferStore.")
+                            || short.starts_with("textureStore.")
+                            || short.starts_with("waveReadLaneFirst.")
+                            || short.starts_with("waveReadLaneAt.")
+                            || short.starts_with("quadRead"))
+                    }
+                    _ => true,
+                };
+                if inspects {
+                    for_each_operand(&inst.op, |v| {
+                        if let V::Inst(src) = v {
+                            bitcast_inspected[src as usize] = true;
+                        }
+                    });
+                }
+            }
+        }
         let mut has_stores = false;
         for blk in &self.blocks {
             for &i in &blk.body {
@@ -504,13 +538,17 @@ impl Module {
                     Op::Store(..) => has_stores = true,
                     Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
                         if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
-                            && (self.may_be_non_finite(*a, 2)
-                                || self.may_be_non_finite(*b, 2)) =>
+                            && (self.may_be_non_finite(*a, 1)
+                                || self.may_be_non_finite(*b, 1)) =>
                     {
                         strict[i as usize] = true;
                     }
                     Op::Cast(Cast::Bitcast, v)
-                        if matches!(self.types[self.type_of(*v).0 as usize], TypeDef::Float) =>
+                        if bitcast_inspected[i as usize]
+                            && matches!(
+                                self.types[self.type_of(*v).0 as usize],
+                                TypeDef::Float
+                            ) =>
                     {
                         if let V::Inst(src) = *v {
                             strict[src as usize] = true;
@@ -520,8 +558,16 @@ impl Module {
                         if matches!(*p, pred::ORD | pred::UNO | pred::UNE)
                             || (*p == pred::OEQ && a == b) =>
                     {
-                        mark(*a, &mut strict, &mut work);
-                        mark(*b, &mut strict, &mut work);
+                        // FastMathFlags `0x19` omits `nnan` and `ninf`, so
+                        // NaN/Inf propagation is preserved; keep only direct
+                        // operands strict instead of poisoning the whole shader
+                        // through LDS stores.
+                        if let V::Inst(idx) = *a {
+                            strict[idx as usize] = true;
+                        }
+                        if let V::Inst(idx) = *b {
+                            strict[idx as usize] = true;
+                        }
                     }
                     Op::Call(f, args) => {
                         let name = self.funcs[*f as usize].name.as_str();
@@ -538,8 +584,9 @@ impl Module {
                             mark(val, &mut strict, &mut work);
                         } else if name.starts_with("dx.op.isSpecialFloat.")
                             && let Some(&val) = args.get(1)
+                            && let V::Inst(idx) = val
                         {
-                            mark(val, &mut strict, &mut work);
+                            strict[idx as usize] = true;
                         }
                     }
                     _ => {}
@@ -2291,12 +2338,11 @@ impl Module {
                         // and sign-bit negations (`fsub ±0.0, x`) strictly IEEE-exact.
                         let is_f32 = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
                         let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
-                        let is_rcp = *op == Bin::SDiv && self.f32_value(*a) == Some(1.0);
                         if self.fast_fp
                             && is_f32
                             && !strict_fp[i as usize]
                             && !is_fneg
-                            && (matches!(op, Bin::Add | Bin::Sub | Bin::Mul) || is_rcp)
+                            && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                         {
                             w.record(2, &[rel(*a), rel(*b), *op as u64, 0x19]);
                         } else {

@@ -130,6 +130,7 @@ static int done_window_failed;
 // consecutive barrier-free render passes can overlap vertex/mesh tiling with
 // the prior pass's fragment stage on Apple Silicon TBDR).
 static id<MTLFence> fence;
+static id<MTLFence> compute_fence;
 static id<MTLFence> rfence;
 static int rfence_armed;
 static int render_barrier_pending;
@@ -426,6 +427,7 @@ static BOOL external_cache_path(NSString *path)
 }
 
 static uint64_t ir_compat_flags(void);
+static int graphics_nobounds(void);
 static int tight_heaps(void);
 
 // `raw`: the cache folder the caller found in its environment (empty: none).
@@ -444,7 +446,7 @@ static void init_cache(const char *raw, BOOL archive_write)
     buf[o] = 0;
     if (raw[i] || buf[0] != '/') return;
     NSString *base = [NSString stringWithUTF8String:buf];
-    NSString *tag = [NSString stringWithFormat:@"metal-cache-v2-f%d-c%llx", gpu_family, (unsigned long long)ir_compat_flags()];
+    NSString *tag = [NSString stringWithFormat:@"metal-cache-v2-f%d-c%llx%s", gpu_family, (unsigned long long)ir_compat_flags(), graphics_nobounds() ? "-gn" : ""];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_root = root;
@@ -1746,6 +1748,7 @@ static NTSTATUS init(void *p)
                 compute_queue = [device newCommandQueueWithMaxCommandBufferCount:128];
                 compute_event = [device newSharedEvent];
                 compute_order_event = [device newSharedEvent];
+                compute_fence = [device newFence];
             }
             fence = [device newFence];
             rfence = [device newFence];
@@ -5171,6 +5174,77 @@ static NTSTATUS present(void *p)
         id<MTLTexture> psrc = (pipeline && present_src)
             ? present_mfx_upscale(&pres_mfx_sync, commands, present_src, (NSUInteger)vp.width, (NSUInteger)vp.height, nil)
             : present_src;
+        // Opt-in diagnostic (`MACBOX_METAL_FRAME_LUMA=1`): sample a 64x64 center
+        // crop of `present_src` every 60 frames to verify non-black, NaN-free output.
+        static int luma_diag = -1;
+        static u64 luma_frames = 0;
+        static id<MTLBuffer> luma_buf = nil;
+        if (luma_diag < 0) {
+            const char *e = getenv("MACBOX_METAL_FRAME_LUMA");
+            luma_diag = (e && !strcmp(e, "1")) ? 1 : 0;
+        }
+        if (__builtin_expect(luma_diag && present_src && (++luma_frames % 60 == 0), 0)) {
+            NSUInteger tw = present_src.width, th = present_src.height;
+            MTLPixelFormat pfmt = present_src.pixelFormat;
+            NSUInteger bpp = (pfmt == MTLPixelFormatRGBA16Float) ? 8
+                : (pfmt == MTLPixelFormatBGRA8Unorm || pfmt == MTLPixelFormatBGRA8Unorm_sRGB
+                   || pfmt == MTLPixelFormatRGBA8Unorm || pfmt == MTLPixelFormatRGBA8Unorm_sRGB
+                   || pfmt == MTLPixelFormatRGB10A2Unorm) ? 4 : 0;
+            if (bpp && tw >= 64 && th >= 64) {
+                NSUInteger cw = 64, ch = 64;
+                NSUInteger bpr = cw * bpp;
+                NSUInteger bytes = bpr * ch;
+                if (!luma_buf || luma_buf.length < bytes) {
+                    luma_buf = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                }
+                if (luma_buf) {
+                    id<MTLBlitCommandEncoder> lblit = [commands blitCommandEncoder];
+                    [lblit copyFromTexture:present_src sourceSlice:0 sourceLevel:0
+                              sourceOrigin:MTLOriginMake((tw - cw) / 2, (th - ch) / 2, 0)
+                                sourceSize:MTLSizeMake(cw, ch, 1)
+                                  toBuffer:luma_buf destinationOffset:0
+                        destinationBytesPerRow:bpr destinationBytesPerImage:bytes];
+                    [lblit endEncoding];
+                    id<MTLBuffer> cap = luma_buf;
+                    u64 fnum = luma_frames;
+                    [commands addCompletedHandler:^(id<MTLCommandBuffer> _cb) {
+                        (void)_cb;
+                        const uint8_t *ptr = (const uint8_t *)cap.contents;
+                        double sum = 0.0, sum2 = 0.0, vmin = 1e9, vmax = -1e9;
+                        u64 nz = 0, nans = 0, total = (u64)cw * (u64)ch;
+                        for (u64 pi = 0; pi < total; pi++) {
+                            double r = 0, g = 0, b = 0;
+                            if (pfmt == MTLPixelFormatRGBA16Float) {
+                                const _Float16 *fp = (const _Float16 *)(ptr + pi * 8);
+                                r = (double)fp[0]; g = (double)fp[1]; b = (double)fp[2];
+                            } else if (pfmt == MTLPixelFormatRGB10A2Unorm) {
+                                uint32_t v; memcpy(&v, ptr + pi * 4, 4);
+                                r = (double)(v & 1023u) / 1023.0;
+                                g = (double)((v >> 10) & 1023u) / 1023.0;
+                                b = (double)((v >> 20) & 1023u) / 1023.0;
+                            } else if (pfmt == MTLPixelFormatBGRA8Unorm || pfmt == MTLPixelFormatBGRA8Unorm_sRGB) {
+                                b = ptr[pi * 4 + 0] / 255.0; g = ptr[pi * 4 + 1] / 255.0; r = ptr[pi * 4 + 2] / 255.0;
+                            } else {
+                                r = ptr[pi * 4 + 0] / 255.0; g = ptr[pi * 4 + 1] / 255.0; b = ptr[pi * 4 + 2] / 255.0;
+                            }
+                            if (!isfinite(r) || !isfinite(g) || !isfinite(b)) { nans++; continue; }
+                            double y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                            sum += y; sum2 += y * y;
+                            if (y > 0.005) nz++;
+                            if (y < vmin) vmin = y;
+                            if (y > vmax) vmax = y;
+                        }
+                        double valid = (double)(total - nans);
+                        double mean = valid > 0 ? sum / valid : 0.0;
+                        double var = valid > 0 ? (sum2 / valid - mean * mean) : 0.0;
+                        double sd = var > 0 ? sqrt(var) : 0.0;
+                        fprintf(stderr, "macbox_metal: frame_luma f=%llu fmt=%lu %lux%lu mean=%.4f std=%.4f nonzero=%.1f%% min=%.4f max=%.4f nan=%llu\n",
+                                (unsigned long long)fnum, (unsigned long)pfmt, (unsigned long)tw, (unsigned long)th,
+                                mean, sd, 100.0 * (double)nz / (double)total, vmin, vmax, (unsigned long long)nans);
+                    }];
+                }
+            }
+        }
         id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (error_info_level() > 0) encoder.label = @"present-render";
         // Cross-CB ordering is handled by `queue_order_event`; only wait on the
@@ -5532,6 +5606,16 @@ static int fast_ir_mode(void)
     return mode;
 }
 
+static int graphics_nobounds(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("MACBOX_METAL_GRAPHICS_NOBOUNDS");
+        on = (v && strcmp(v, "1") == 0) ? 1 : 0;
+    }
+    return on;
+}
+
 static uint64_t ir_compat_flags(void)
 {
     const char *env = getenv("MACBOX_METAL_IR_FLAGS");
@@ -5553,9 +5637,7 @@ static uint64_t ir_compat_flags(void)
     }
     if (fast == 3) {
         // Safe fast IR (`nan`/`safe`, default): drop loop yield for speed while
-        // keeping hardware bounds checks (bit 1) and sample-NaN-to-zero (bit 32)
-        // so out-of-bounds tile/edge reads never inject garbage/Inf into HDR
-        // bloom or DOF tile classification.
+        // keeping hardware bounds checks (bit 1) and sample-NaN-to-zero (bit 32).
     } else if (fast == 4) {
         // `nobounds`: drop per-load bounds checks (bit 1) while keeping
         // sample-NaN-to-zero (bit 32) so NaNs cannot hang compute loops.
@@ -5564,6 +5646,8 @@ static uint64_t ir_compat_flags(void)
         flags &= ~(uint64_t)1;
     }
     if (fast == 2) flags &= ~(uint64_t)(2 | 16 | 32);
+    const char *snan = getenv("MACBOX_METAL_SAMPLE_NAN");
+    if (snan && strcmp(snan, "0") == 0) flags &= ~(uint64_t)32;
     return flags;
 }
 
@@ -5620,6 +5704,7 @@ enum {
     COMPUTE_PLAIN = 3,
     VERTEX_PLAIN = 4,
     FRAGMENT_PLAIN = 5,
+    MESH_PLAIN = 6,
 };
 
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
@@ -5633,15 +5718,21 @@ static void configure(IRCompiler *compiler, uint64_t extra, int need_fp64, int m
     int is_compute = (mode == COMPUTE_PLAIN);
     int is_vertex = (mode == VERTEX_PLAIN);
     int is_fragment = (mode == FRAGMENT_PLAIN);
+    int is_mesh = (mode == MESH_PLAIN);
     uint64_t flags = ir_compat_flags() | extra;
     if (is_compute) {
         flags &= ~(uint64_t)(2 | 8 | 16);
     } else if (is_fragment) {
         // Fragment shaders do not emit clip-space positions (bits 2, 16).
         flags &= ~(uint64_t)(2 | 16);
+        if (graphics_nobounds() && !extra) flags &= ~(uint64_t)1;
     } else if (is_vertex) {
         // Plain vertex shaders have no screen-space derivatives for LOD bias (bit 8).
         flags &= ~(uint64_t)8;
+        if (graphics_nobounds() && !extra) flags &= ~(uint64_t)1;
+    } else if (is_mesh) {
+        flags &= ~(uint64_t)8;
+        if (graphics_nobounds() && !extra) flags &= ~(uint64_t)1;
     }
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
@@ -5651,7 +5742,7 @@ static void configure(IRCompiler *compiler, uint64_t extra, int need_fp64, int m
     // Keep FloatToUnorm enabled on compute pipelines too: compute post-process,
     // tonemap, and UAV-writing shaders store HDR floats into UNORM targets and
     // need D3D12's NaN -> 0.0 / out-of-range clamp semantics.
-    if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, is_vertex ? 0 : 1);
+    if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, (is_vertex || is_mesh) ? 0 : 1);
     if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, (is_compute || is_vertex || is_fragment) ? 0 : 1);
     if (ir.ShaderDetection) ir.ShaderDetection(compiler, family >= 1008);
 }
@@ -5692,14 +5783,23 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     uint32_t hdr[3] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
     uint64_t flags = ir_compat_flags() | ir_checked(dxil, len);
+    int fast = fast_ir_mode();
     if (mode == COMPUTE_PLAIN) {
         flags &= ~(uint64_t)(2 | 8 | 16);
         uint32_t f2u = 1;
         CC_SHA256_Update(&ctx, &f2u, sizeof(f2u));
-    } else if (mode == FRAGMENT_PLAIN) flags &= ~(uint64_t)(2 | 16);
-    else if (mode == VERTEX_PLAIN) flags &= ~(uint64_t)8;
+    } else if (mode == FRAGMENT_PLAIN) {
+        flags &= ~(uint64_t)(2 | 16);
+        if (graphics_nobounds() && !ir_checked(dxil, len)) flags &= ~(uint64_t)1;
+    } else if (mode == VERTEX_PLAIN || mode == MESH_PLAIN) {
+        flags &= ~(uint64_t)8;
+        if (graphics_nobounds() && !ir_checked(dxil, len)) flags &= ~(uint64_t)1;
+        if (mode == MESH_PLAIN) {
+            uint32_t f2u = 0;
+            CC_SHA256_Update(&ctx, &f2u, sizeof(f2u));
+        }
+    }
     CC_SHA256_Update(&ctx, &flags, sizeof(flags));
-    int fast = fast_ir_mode();
     if (fast) {
         uint32_t fv = (uint32_t)fast;
         CC_SHA256_Update(&ctx, &fv, sizeof(fv));
@@ -6545,7 +6645,7 @@ static NTSTATUS make_graphics(void *p)
         long vertex_output = 0;
         id<MTLFunction> first = a->kind == 3
             ? convert_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, a->err, sizeof(a->err), NULL)
-            : convert_as(a->first, a->first_len, a->kind == 1 ? VERTEX_PLAIN : PLAIN, NULL, 0, a->err, sizeof(a->err), &json);
+            : convert_as(a->first, a->first_len, a->kind == 1 ? VERTEX_PLAIN : (a->kind == 2 ? MESH_PLAIN : PLAIN), NULL, 0, a->err, sizeof(a->err), &json);
         id<MTLFunction> geometry = first && a->kind == 3
             ? convert_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, a->err, sizeof(a->err), &json)
             : nil;
@@ -7306,7 +7406,7 @@ static u64 compute_fence_run(const u64 *w, u64 n, int direct_mode, int wrote,
     u64 at = 0;
     while (at < n && (w[at] & 0xffff) == K_BARRIER) {
         u64 len = (w[at] >> 16) & 0xffff;
-        if (!len || len > 9 || len > n - at) return 0;
+        if (!len || len > 33 || len > n - at) return 0;
         if (!(w[at] & K_BARRIER_NO_IND)) saw_buffer_barrier = 1;
         at += len;
     }

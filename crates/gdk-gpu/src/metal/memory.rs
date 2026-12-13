@@ -1460,6 +1460,20 @@ pub(crate) fn use_cached_inline_place(place: Place, va: u64, len: u64) {
     ensure_resident(place.handle);
 }
 
+#[inline]
+pub(crate) fn use_cached_inline_place_fast(place: Place, va: u64, len: u64, collecting: bool) {
+    if collecting {
+        collect(place.handle, place.wrap_id);
+    }
+    note_page_used(va, len);
+    ensure_resident(place.handle);
+}
+
+#[inline]
+pub(crate) fn is_collecting() -> bool {
+    SINK.with(|s| s.borrow().is_some())
+}
+
 /// Like [`translate`], also reporting whether the returned `Place` is a single
 /// contiguous wrap (safe to range-cache for smaller sub-ranges while
 /// `unmap_epoch` is unchanged) rather than a multi-wrap span.

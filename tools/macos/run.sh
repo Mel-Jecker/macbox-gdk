@@ -256,8 +256,28 @@ d MACBOX_DISPATCH_CLAMPS 1
 d MACBOX_BATCH_CLAMPS 1
 d MACBOX_METAL_BC_CASTS 1
 d MACBOX_METAL_FAST_IR nobounds
-# Apply the GPU work budget to single-record indirect dispatches too.
-d MACBOX_METAL_DIRECT_INDIRECT_COMPUTE 0
+# Auto-detect Apple M4 with 24 GiB unified memory and apply the verified M4 24 GiB
+# runtime defaults (direct single-record indirect compute, graphics-stage nobounds,
+# sample NaN-to-zero off, hot-open=2, and 60 Hz frame pacing). Any explicit env var
+# wins; other Macs keep the conservative upstream defaults.
+HOST_MEM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+case "$HOST_MEM_BYTES" in ''|*[!0-9]*) HOST_MEM_BYTES=0 ;; esac
+HOST_MEM_GIB=$((HOST_MEM_BYTES / 1073741824))
+HOST_CHIP="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
+IS_M4_24G=0
+case "$HOST_CHIP" in
+    *M4*) [ "$HOST_MEM_GIB" -eq 24 ] && IS_M4_24G=1 ;;
+esac
+if [ "$IS_M4_24G" -eq 1 ]; then
+    d MACBOX_METAL_GRAPHICS_NOBOUNDS 1
+    d MACBOX_METAL_SAMPLE_NAN 0
+    d MACBOX_METAL_DIRECT_INDIRECT_COMPUTE 3
+    d MACBOX_HOT_OPEN 2
+    d MACBOX_FRAME_HZ 60
+else
+    # Apply the GPU work budget to single-record indirect dispatches too.
+    d MACBOX_METAL_DIRECT_INDIRECT_COMPUTE 0
+fi
 # Commit earlier work before each indirect compute dispatch so it never reads
 # stale GPU-written arguments (geometry flickering in and out).
 d MACBOX_METAL_INDIRECT_COMPUTE_CUT 1

@@ -262,6 +262,21 @@ impl Lower<'_> {
             let (x, y) = if constant_second { (other, constant) } else { (constant, other) };
             return Some(self.binary(op, x, y));
         }
+        // Two non-negative operands cannot contain `-0.0`, so `+0.0`/`-0.0`
+        // sign tie-breaking is a no-op; emit a direct `FMax`/`FMin` (avoiding
+        // integer bitcast tie-breaking that also blocks FMA contraction).
+        if self.is_non_neg(a) && self.is_non_neg(b) {
+            let r = if self.is_flushed(a) && self.is_flushed(b) {
+                self.binary(op, a, b)
+            } else if self.daz(&[a, b]) {
+                let r = self.binary(op, a, b);
+                self.ftz(r)
+            } else {
+                let (a, b) = (self.ftz(a), self.ftz(b));
+                self.binary(op, a, b)
+            };
+            return Some(r);
+        }
         None
     }
 

@@ -4261,14 +4261,18 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 flags |= crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT;
             }
             let mut res_handles: Vec<(Handle, Option<(u64, u64, u64)>)> = Vec::new();
-            if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
+            if !global_barrier
+                && !touched.is_empty()
+                && touched.len() <= crate::metal::Stream::MAX_BARRIER_RESOURCES
+                && syncs.is_empty()
+            {
                 let mut ok = true;
                 let mut push_handle = |h: Handle, fix: Option<(u64, u64, u64)>| -> bool {
                     if h == 0 {
                         return false;
                     }
                     if !res_handles.iter().any(|&(eh, _)| eh == h) {
-                        if res_handles.len() >= 8 {
+                        if res_handles.len() >= crate::metal::Stream::MAX_BARRIER_RESOURCES {
                             return false;
                         }
                         res_handles.push((h, fix));
@@ -4674,14 +4678,18 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 flags |= crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT;
             }
             let mut res_handles: Vec<(Handle, Option<(u64, u64, u64)>)> = Vec::new();
-            if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
+            if !global_barrier
+                && !touched.is_empty()
+                && touched.len() <= crate::metal::Stream::MAX_BARRIER_RESOURCES
+                && syncs.is_empty()
+            {
                 let mut ok = true;
                 let mut push_handle = |h: Handle, fix: Option<(u64, u64, u64)>| -> bool {
                     if h == 0 {
                         return false;
                     }
                     if !res_handles.iter().any(|&(eh, _)| eh == h) {
-                        if res_handles.len() >= 8 {
+                        if res_handles.len() >= crate::metal::Stream::MAX_BARRIER_RESOURCES {
                             return false;
                         }
                         res_handles.push((h, fix));

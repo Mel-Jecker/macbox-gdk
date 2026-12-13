@@ -41,6 +41,7 @@ Display & Upscaling:
   --retina | --no-retina          Toggle Retina HiDPI backing (MACBOX_METAL_RETINA)
   --drawable-max <WxH>            Cap Metal drawable pixels while keeping aspect (MACBOX_DRAWABLE_MAX; 0 disables)
   --display-mode <WxH[@Hz]>       Override DXGI output mode advertised to title (MACBOX_DISPLAY_MODE)
+  --frame-hz <Hz>                 Override frame-pacing clock rate, e.g. 30 or 60 (MACBOX_FRAME_HZ)
   --present-metalfx | --no-present-metalfx
                                   Toggle MetalFX Spatial present upscaling (MACBOX_PRESENT_METALFX)
   --direct-msl | --no-direct-msl  Toggle Direct MSL compute lowering (MACBOX_METAL_DIRECT_MSL)
@@ -173,6 +174,11 @@ ENV_FULLSCREEN=""
 ENV_RETINA=""
 ENV_DRAWABLE_MAX=""
 ENV_DISPLAY_MODE=""
+ENV_FRAME_HZ=""
+ENV_DIRECT_INDIRECT_COMPUTE=""
+ENV_GRAPHICS_NOBOUNDS=""
+ENV_SAMPLE_NAN=""
+ENV_HOT_OPEN=""
 ENV_PRESENT_METALFX=""
 ENV_FG=""
 ENV_HUD=""
@@ -356,6 +362,18 @@ MEM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
 case "$MEM_BYTES" in ''|*[!0-9]*) MEM_BYTES=0 ;; esac
 DETECTED_GIB=$((MEM_BYTES / 1073741824))
 DETECTED_CHIP="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
+IS_M4_24G=0
+case "$DETECTED_CHIP" in
+    *M4*) [ "$DETECTED_GIB" -eq 24 ] && IS_M4_24G=1 ;;
+esac
+apply_m4_24g_tuning() {
+    [ "$IS_M4_24G" -eq 1 ] || return 0
+    preset_val ENV_FRAME_HZ MACBOX_FRAME_HZ "60"
+    preset_val ENV_DIRECT_INDIRECT_COMPUTE MACBOX_METAL_DIRECT_INDIRECT_COMPUTE "3"
+    preset_val ENV_GRAPHICS_NOBOUNDS MACBOX_METAL_GRAPHICS_NOBOUNDS "1"
+    preset_val ENV_SAMPLE_NAN MACBOX_METAL_SAMPLE_NAN "0"
+    preset_val ENV_HOT_OPEN MACBOX_HOT_OPEN "2"
+}
 detect_preset() {
     IS_HIGH_TIER=0
     case "$DETECTED_CHIP" in
@@ -407,6 +425,7 @@ if [ -z "$PRESET" ]; then
     detect_preset
     AUTO_PRESET=1
 fi
+apply_m4_24g_tuning
 
 # Pass 2: parse flags and leave optional title arguments in the positional list.
 TARGET_EXE=""
@@ -450,6 +469,10 @@ while [ $# -gt 0 ]; do
             require_val "$@"; ENV_DISPLAY_MODE="$2"; shift 2 ;;
         --display-mode=*)
             ENV_DISPLAY_MODE="${1#*=}"; shift ;;
+        --frame-hz)
+            require_val "$@"; ENV_FRAME_HZ="$2"; shift 2 ;;
+        --frame-hz=*)
+            ENV_FRAME_HZ="${1#*=}"; shift ;;
         --present-metalfx)
             ENV_PRESENT_METALFX="1"; shift ;;
         --no-present-metalfx)
@@ -616,6 +639,9 @@ if [ "$AUTO_PRESET" -eq 1 ]; then
 else
     echo "macbox: using preset '$PRESET'"
 fi
+if [ "$IS_M4_24G" -eq 1 ]; then
+    echo "macbox: M4 24 GiB tuning active (frame_hz=${ENV_FRAME_HZ:-default}, direct_ind_c=${ENV_DIRECT_INDIRECT_COMPUTE:-default}, graphics_nobounds=${ENV_GRAPHICS_NOBOUNDS:-default}, sample_nan=${ENV_SAMPLE_NAN:-default}, hot_open=${ENV_HOT_OPEN:-default})"
+fi
 if [ "$DETECTED_GIB" -gt 0 ] && [ "$DETECTED_GIB" -le 28 ] && [ "$ENV_MAX_TEX_DIM" = "0" ]; then
     echo "macbox: warning: uncapped textures (--max-tex-dim 0) on a ${DETECTED_GIB} GiB Mac can trigger VM swap thrashing; try --preset 1080p or --max-tex-dim 256" >&2
 fi
@@ -640,6 +666,11 @@ export_if_set MACBOX_FULLSCREEN "$ENV_FULLSCREEN"
 export_if_set MACBOX_METAL_RETINA "$ENV_RETINA"
 export_if_set MACBOX_DRAWABLE_MAX "$ENV_DRAWABLE_MAX"
 export_if_set MACBOX_DISPLAY_MODE "$ENV_DISPLAY_MODE"
+export_if_set MACBOX_FRAME_HZ "$ENV_FRAME_HZ"
+export_if_set MACBOX_METAL_DIRECT_INDIRECT_COMPUTE "$ENV_DIRECT_INDIRECT_COMPUTE"
+export_if_set MACBOX_METAL_GRAPHICS_NOBOUNDS "$ENV_GRAPHICS_NOBOUNDS"
+export_if_set MACBOX_METAL_SAMPLE_NAN "$ENV_SAMPLE_NAN"
+export_if_set MACBOX_HOT_OPEN "$ENV_HOT_OPEN"
 export_if_set MACBOX_PRESENT_METALFX "$ENV_PRESENT_METALFX"
 export_if_set MACBOX_METALFX_FG "$ENV_FG"
 export_if_set MACBOX_FPS_HUD "$ENV_HUD"

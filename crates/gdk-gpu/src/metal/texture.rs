@@ -58,6 +58,15 @@ pub(crate) mod kind {
 /// levels, first slice, slices, and packed `ViewArgs.swizzle` (0: identity).
 pub(crate) type ViewKey = (u64, u64, u32, u32, u32, u32, u64);
 
+/// Bumped whenever any `MetalTexture` is evicted or replaced so lock-free L1
+/// descriptor caches can validate texture-owner liveness without locking.
+static EVICT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn evict_epoch() -> u64 {
+    EVICT_EPOCH.load(Ordering::Acquire)
+}
+
 /// Which side of a depth/stencil texture and its compute twin is newer.
 pub(crate) const BOTH: u8 = 0;
 pub(crate) const DEPTH: u8 = 1;
@@ -285,6 +294,7 @@ pub(crate) fn forget_at(memory: u64) {
                     kept.push(k);
                 } else if let Some(t) = m.remove(&k) {
                     t.evicted.store(true, Ordering::Release);
+                    EVICT_EPOCH.fetch_add(1, Ordering::Release);
                     evicted.push(t);
                 }
             }
@@ -740,6 +750,7 @@ pub(crate) fn evict_unused(frame: u64) {
                     });
                     if ok && let Some(t) = m.remove(&k) {
                         t.evicted.store(true, Ordering::Release);
+                        EVICT_EPOCH.fetch_add(1, Ordering::Release);
                         by_remove.push((mem, k));
                         evicted.push(t);
                     }
@@ -816,6 +827,7 @@ pub(crate) fn evict_unused(frame: u64) {
                     });
                     if ok && let Some(t) = m.remove(&k) {
                         t.evicted.store(true, Ordering::Release);
+                        EVICT_EPOCH.fetch_add(1, Ordering::Release);
                         by_remove.push((mem, k));
                         evicted.push(t);
                     }
@@ -2694,6 +2706,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
                 })
                 .ok();
             old.evicted.store(true, Ordering::Release);
+            EVICT_EPOCH.fetch_add(1, Ordering::Release);
             (Some(old), t)
         } else {
             let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());

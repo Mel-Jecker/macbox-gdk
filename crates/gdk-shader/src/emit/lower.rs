@@ -9154,7 +9154,34 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let lane = self.console_lane();
-                let below = if name == "v_mbcnt_lo_u32_b32" {
+                let is_lo = name == "v_mbcnt_lo_u32_b32";
+                let wave32_only = self.mask_data == MaskData::Host || !self.x.native.wave64;
+                if self.s.m.int_value(a) == Some(-1) {
+                    let n = if is_lo {
+                        if wave32_only {
+                            lane
+                        } else {
+                            let k32 = k(self, 32);
+                            let lt = self.s.m.cmp(c, pred::IULT, lane, k32);
+                            self.s.m.select(c, lt, lane, k32)
+                        }
+                    } else if wave32_only {
+                        k(self, 0)
+                    } else {
+                        let (k32, z) = (k(self, 32), k(self, 0));
+                        let t = self.s.m.bin(c, Bin::Sub, lane, k32);
+                        let low = self.s.m.cmp(c, pred::IULT, lane, k32);
+                        self.s.m.select(c, low, z, t)
+                    };
+                    return Ok(if self.s.m.int_value(b) == Some(0) {
+                        n
+                    } else if self.s.m.int_value(n) == Some(0) {
+                        b
+                    } else {
+                        self.s.m.bin(c, Bin::Add, n, b)
+                    });
+                }
+                let below = if is_lo {
                     lane
                 } else {
                     let (k32, z) = (k(self, 32), k(self, 0));

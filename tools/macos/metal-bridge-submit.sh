@@ -89,7 +89,8 @@ static NTSTATUS submit(void *p)
         }
         u64 sub_locked_ns = sub_enter_ns ? now_ns() : 0;
         int err_info = error_info_level();
-        int use_compute = async_compute_on && compute_queue && compute_event && compute_order_event && ((a->flags & 1) != 0);
+        int use_compute = async_compute_on && compute_queue && compute_event && compute_order_event && compute_fence && ((a->flags & 1) != 0);
+        id<MTLFence> cb_fence = use_compute ? compute_fence : fence;
         u64 dbg_step = 0, dbg_at = 0, dbg_kind = 0, dbg_len = 0;
         int sub_cb_committed = 0, gprof_handed_off = 0;
         int gprof_slot = -1;
@@ -102,8 +103,10 @@ static NTSTATUS submit(void *p)
         int saved_render_barrier = render_barrier_pending;
         u64 saved_rt_event_waited = atomic_load_explicit(&rt_event_waited, memory_order_relaxed);
         int cb_fence_armed = 0;
-        rfence_armed = 0;
-        render_barrier_pending = 0;
+        if (!use_compute) {
+            rfence_armed = 0;
+            render_barrier_pending = 0;
+        }
         NSMutableArray *cb_unresident = nil;
         NSMutableArray<id<MTLBuffer>> *detile_keep = nil;
         id<MTLResidencySet> detile_overflow = nil;
@@ -253,9 +256,12 @@ static NTSTATUS submit(void *p)
         int compute_wrote_since_enc = 0;
         int ind_c_saw_barrier = 0;
         // An indirect-argument barrier (no K_BARRIER_NO_IND) since the last
-        // MACBOX_METAL_INDIRECT_COMPUTE_CUT commit: only then can earlier work in
-        // this command buffer have produced arguments the title wants ordered.
-        int ind_cut_barrier = 0;
+        // MACBOX_METAL_INDIRECT_COMPUTE_CUT commit: track exact resource handles
+        // when barriers carry them so unrelated resource barriers do not cut the
+        // command buffer before an indirect compute dispatch on another buffer.
+        int ind_cut_global = 0;
+        u64 ind_cut_res[32];
+        u64 ind_cut_n = 0;
         u64 gprof_sb_cap = 0;
         id<MTLCounterSampleBuffer> gprof_sb = (st_on >= 2) ? gprof_acquire_sb(&gprof_slot, &gprof_sb_cap) : nil;
         MTLTimestamp gprof_min_ts = 0;
@@ -380,7 +386,7 @@ static NTSTATUS submit(void *p)
         } \
     } \
 } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rbar_clean.count = 0; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
+#define END_COMPUTE if (compute) { [compute updateFence:cb_fence]; [compute endEncoding]; compute = nil; rbar_clean.count = 0; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; cb_fence_armed = 1; if (!use_compute) { rfence_armed = 0; render_barrier_pending = 0; } gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
 #define FLUSH_TYPED_READ_INVAL(hdr) do { \
             if (__builtin_expect(typed_read_inval_pending, 0) && compute \
                 && (!((hdr) & K_DISPATCH_HAS_WRITE_MASK) || ((hdr) & K_DISPATCH_READ_TYPED))) { \
@@ -391,7 +397,7 @@ static NTSTATUS submit(void *p)
                 buf_wrote_since_tex_bar = 0; \
             } \
         } while (0)
-#define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
+#define END_BLIT if (blit) { [blit updateFence:cb_fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; cb_fence_armed = 1; if (!use_compute) { rfence_armed = 0; render_barrier_pending = 0; } gprof_cur = -1; }
 #define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; has_cur_pass = 0; skip_next_pass = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
             if (gprof_sb && gprof_nsamp + 2 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) { \
@@ -409,7 +415,7 @@ static NTSTATUS submit(void *p)
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
                 gprof_cur = -1; \
             } \
-            if (cb_fence_armed) [compute waitForFence:fence]; if (rfence_armed) [compute waitForFence:rfence]; st_cenc++; cb_encoded = 1; \
+            if (cb_fence_armed) [compute waitForFence:cb_fence]; if (!use_compute && rfence_armed) [compute waitForFence:rfence]; st_cenc++; cb_encoded = 1; \
             if (__builtin_expect(err_info > 0, 0)) compute.label = [NSString stringWithFormat:@"compute#%llu", (unsigned long long)st_cenc]; \
             if (__builtin_expect(!fn_c_pipe || object_getClass(compute) != c_imp_cls, 0)) { \
                 c_imp_cls = object_getClass(compute); \
@@ -437,7 +443,7 @@ static NTSTATUS submit(void *p)
                 blit = [commands blitCommandEncoder]; \
                 gprof_cur = -1; \
             } \
-            if (cb_fence_armed) [blit waitForFence:fence]; if (rfence_armed) [blit waitForFence:rfence]; st_benc++; cb_encoded = 1; \
+            if (cb_fence_armed) [blit waitForFence:cb_fence]; if (!use_compute && rfence_armed) [blit waitForFence:rfence]; st_benc++; cb_encoded = 1; \
             if (__builtin_expect(err_info > 0, 0)) blit.label = [NSString stringWithFormat:@"blit#%llu", (unsigned long long)st_benc]; }
 #define FLUSH_RESIDENCY() do { commit_residency_added(st_on, &st_rcom, &st_rcom_ns, &st_r_ns, &st_rw_ns, &st_rr_ns); } while (0)
 #define FLUSH_PRE_MFX() do { \
@@ -483,17 +489,22 @@ static NTSTATUS submit(void *p)
             commands = nil; \
             cb_encoded = 0; \
             cb_wrote_buf_since_cut = 0; \
+            ind_cut_global = 0; \
+            ind_cut_n = 0; \
             cb_fence_armed = 0; \
-            rfence_armed = 0; \
-            render_barrier_pending = 0; \
+            if (!use_compute) { \
+                rfence_armed = 0; \
+                render_barrier_pending = 0; \
+            } \
         } while (0)
 #define WAIT_FOR_MFX_DEPS(cb) do { \
-            if (queue_order_event && queue_order_seq > 0) { \
+            if (!use_compute && queue_order_event && queue_order_seq > 0) { \
                 order_wait((cb), queue_order_seq); \
             } \
             if (use_compute) { \
-                if (compute_event && last_compute_serial > 0) { \
-                    [(cb) encodeWaitForEvent:compute_event value:last_compute_serial]; \
+                u64 _w_cser = atomic_load_explicit(&last_compute_serial, memory_order_relaxed); \
+                if (compute_event && _w_cser > 0) { \
+                    [(cb) encodeWaitForEvent:compute_event value:_w_cser]; \
                 } \
                 if (compute_order_event && compute_order_seq > 0) { \
                     [(cb) encodeWaitForEvent:compute_order_event value:compute_order_seq]; \
@@ -505,9 +516,13 @@ static NTSTATUS submit(void *p)
             WAIT_FOR_MFX_DEPS(commands); \
             cb_encoded = 0; \
             cb_wrote_buf_since_cut = 0; \
+            ind_cut_global = 0; \
+            ind_cut_n = 0; \
             cb_fence_armed = 0; \
-            rfence_armed = 0; \
-            render_barrier_pending = 0; \
+            if (!use_compute) { \
+                rfence_armed = 0; \
+                render_barrier_pending = 0; \
+            } \
         } while (0)
 #define FG_SNAP_RUN(req_) do { \
             struct fg_snap_plan _fgp; \
@@ -603,7 +618,16 @@ static NTSTATUS submit(void *p)
         // its batch. Reserve their space only if that scan can run.
         if (clamp_compute) scratch_bytes += direct_bytes;
         int need_clamp = scratch_bytes > 16;
-        u64 done_serial = (need_clamp || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes) ? event.signaledValue : 0;
+        u64 done_serial = 0;
+        if (need_clamp || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes) {
+            u64 cur_done = completed_serial();
+            if (atomic_load_explicit(&last_compute_serial, memory_order_relaxed) > 0) {
+                done_serial = cur_done;
+            } else {
+                u64 ev_val = event.signaledValue;
+                done_serial = cur_done > ev_val ? cur_done : ev_val;
+            }
+        }
         id<MTLBuffer> rect_scratch = rect_scratch_bytes > 0
             ? acquire_private_scratch(rect_ring_buf, rect_ring_serial, 16, rect_scratch_bytes, done_serial, &rect_slot)
             : nil;
@@ -709,8 +733,19 @@ static NTSTATUS submit(void *p)
                     // commit the producer on this queue before encoding the indirect fetch.
                     // Only after an indirect-argument barrier: a run of indirect
                     // dispatches behind one barrier commits once, not once each.
-                    if (indirect_compute_cut && ind_cut_barrier && cb_wrote_buf_since_cut && cb_encoded && o[1]) {
-                        ind_cut_barrier = 0;
+                    int need_cut = 0;
+                    if (indirect_compute_cut && cb_wrote_buf_since_cut && cb_encoded && o[1]) {
+                        if (ind_cut_global) {
+                            need_cut = 1;
+                        } else if (ind_cut_n > 0) {
+                            for (u64 ci = 0; ci < ind_cut_n; ci++) {
+                                if (ind_cut_res[ci] == o[1]) { need_cut = 1; break; }
+                            }
+                        }
+                    }
+                    if (need_cut) {
+                        ind_cut_global = 0;
+                        ind_cut_n = 0;
                         FLUSH_PRE_MFX();
                         // Wait on the event the producer just encoded. Reusing both
                         // encoder fences here can wait on an unrelated render pass
@@ -1068,11 +1103,49 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             case K_BARRIER: {
-                if (!(header & K_BARRIER_NO_IND) && cb_wrote_buf_since_cut) ind_cut_barrier = 1;
+                if (!(header & K_BARRIER_NO_IND) && cb_wrote_buf_since_cut) {
+                    if (len > 1 && len <= 33 && !ind_cut_global) {
+                        for (u64 ri = 0; ri < len - 1; ri++) {
+                            u64 h = o[ri];
+                            int seen = 0;
+                            for (u64 ci = 0; ci < ind_cut_n; ci++) {
+                                if (ind_cut_res[ci] == h) { seen = 1; break; }
+                            }
+                            if (!seen) {
+                                if (ind_cut_n < 32) ind_cut_res[ind_cut_n++] = h;
+                                else { ind_cut_global = 1; break; }
+                            }
+                        }
+                    } else {
+                        ind_cut_global = 1;
+                    }
+                }
                 if (compute && compute_dirty) {
                     u64 covered = compute_fence_run(w + at, a->words - at, direct_ind_c,
                         compute_wrote_since_enc, ind_c_saw_barrier, clamped_at || rect_offs);
                     if (covered) {
+                        for (u64 cb = len; cb < covered && cb_wrote_buf_since_cut && !ind_cut_global;) {
+                            u64 bh = w[at + cb], bl = (bh >> 16) & 0xffff;
+                            if (!bl || cb + bl > covered) break;
+                            if (!(bh & K_BARRIER_NO_IND)) {
+                                if (bl > 1 && bl <= 33) {
+                                    for (u64 ri = 0; ri < bl - 1; ri++) {
+                                        u64 h = w[at + cb + 1 + ri];
+                                        int seen = 0;
+                                        for (u64 ci = 0; ci < ind_cut_n; ci++) {
+                                            if (ind_cut_res[ci] == h) { seen = 1; break; }
+                                        }
+                                        if (!seen) {
+                                            if (ind_cut_n < 32) ind_cut_res[ind_cut_n++] = h;
+                                            else { ind_cut_global = 1; break; }
+                                        }
+                                    }
+                                } else {
+                                    ind_cut_global = 1;
+                                }
+                            }
+                            cb += bl;
+                        }
                         // Perform the existing encoder transition here. COMPUTE
                         // and BLIT wait on this fence before issuing any work.
                         END_COMPUTE
@@ -1225,7 +1298,24 @@ static NTSTATUS submit(void *p)
                                 }
                                 if (!(nh & K_BARRIER_NO_IND)) {
                                     ind_c_saw_barrier = 1;
-                                    if (cb_wrote_buf_since_cut) ind_cut_barrier = 1;
+                                    if (cb_wrote_buf_since_cut) {
+                                        if (nl > 1 && nl <= 33 && !ind_cut_global) {
+                                            const u64 *co = w + at + len + 1;
+                                            for (u64 ri = 0; ri < nl - 1; ri++) {
+                                                u64 h = co[ri];
+                                                int seen = 0;
+                                                for (u64 ci = 0; ci < ind_cut_n; ci++) {
+                                                    if (ind_cut_res[ci] == h) { seen = 1; break; }
+                                                }
+                                                if (!seen) {
+                                                    if (ind_cut_n < 32) ind_cut_res[ind_cut_n++] = h;
+                                                    else { ind_cut_global = 1; break; }
+                                                }
+                                            }
+                                        } else {
+                                            ind_cut_global = 1;
+                                        }
+                                    }
                                 }
                                 if (rfence_armed && !(nh & (K_BARRIER_NO_RENDER | K_BARRIER_RENDER_FRAG_ONLY)))
                                     render_barrier_pending = 1;
@@ -3667,8 +3757,10 @@ static NTSTATUS submit(void *p)
                 fflush(stderr);
             }
             if (!sub_cb_committed) {
-                rfence_armed = saved_rfence_armed;
-                render_barrier_pending = saved_render_barrier;
+                if (!use_compute) {
+                    rfence_armed = saved_rfence_armed;
+                    render_barrier_pending = saved_render_barrier;
+                }
                 atomic_store_explicit(&rt_event_waited, saved_rt_event_waited, memory_order_release);
                 for (int di = 0; di < detile_used_n; di++) detile_ring_serial[detile_used_slots[di]] = 0;
                 for (int ji = 0; ji < detile_jobs_used_n; ji++) detile_jobs_serial[detile_jobs_used_slots[ji]] = 0;
@@ -3956,8 +4048,10 @@ static NTSTATUS submit(void *p)
             @try { if (render) [render endEncoding]; } @catch (id _e) {}
             compute = nil; blit = nil; render = nil;
             if (!sub_cb_committed) {
-                rfence_armed = saved_rfence_armed;
-                render_barrier_pending = saved_render_barrier;
+                if (!use_compute) {
+                    rfence_armed = saved_rfence_armed;
+                    render_barrier_pending = saved_render_barrier;
+                }
                 atomic_store_explicit(&rt_event_waited, saved_rt_event_waited, memory_order_release);
                 for (int di = 0; di < detile_used_n; di++) detile_ring_serial[detile_used_slots[di]] = 0;
                 for (int ji = 0; ji < detile_jobs_used_n; ji++) detile_jobs_serial[detile_jobs_used_slots[ji]] = 0;

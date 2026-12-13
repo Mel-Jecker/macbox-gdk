@@ -456,9 +456,11 @@ impl Lower<'_> {
                     let vz = l.s.m.cmp(blk, pred::OLE, b[2], b[5]);
                     let vxy = l.s.m.bin(blk, Bin::And, vx, vy);
                     let valid = l.s.m.bin(blk, Bin::And, vxy, vz);
+                    let valid_child = l.s.m.cmp(blk, pred::NE, w[i], none);
                     let hit = l.s.m.bin(blk, Bin::And, hit, valid);
+                    let hit = l.s.m.bin(blk, Bin::And, hit, valid_child);
                     ch[i] = l.s.m.select(blk, hit, w[i], none);
-                    ky[i] = near;
+                    ky[i] = l.s.m.select(blk, hit, near, inf);
                 } else {
                     let mut nan = l.s.m.bool(false);
                     let (mut near, mut far) = (zero, inf);
@@ -496,9 +498,11 @@ impl Lower<'_> {
                     let within = l.s.m.cmp(blk, pred::OLE, near, far);
                     let t = l.s.m.bool(true);
                     let not_nan = l.s.m.bin(blk, Bin::Xor, nan, t);
+                    let valid_child = l.s.m.cmp(blk, pred::NE, w[i], none);
                     let hit = l.s.m.bin(blk, Bin::And, within, not_nan);
+                    let hit = l.s.m.bin(blk, Bin::And, hit, valid_child);
                     ch[i] = l.s.m.select(blk, hit, w[i], none);
-                    ky[i] = near;
+                    ky[i] = l.s.m.select(blk, hit, near, inf);
                 }
             }
             l.s.m.terminate(blk, super::Term::Br(merge));
@@ -538,13 +542,10 @@ impl Lower<'_> {
             p
         });
         // GPURT's network emitted once after merging box16/box32:
-        // a valid child moves before a farther or invalid one.
+        // invalid children carry `+inf` keys so a single `OLT(ky[b], ky[a])`
+        // moves any valid closer hit ahead of farther or invalid ones.
         for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
-            let valid_b = self.s.m.cmp(merge, pred::NE, ch[b], none);
-            let closer = self.s.m.cmp(merge, pred::OLT, ky[b], ky[a]);
-            let move_b = self.s.m.bin(merge, Bin::And, valid_b, closer);
-            let invalid_a = self.s.m.cmp(merge, pred::EQ, ch[a], none);
-            let swap = self.s.m.bin(merge, Bin::Or, move_b, invalid_a);
+            let swap = self.s.m.cmp(merge, pred::OLT, ky[b], ky[a]);
             let (ca, cb) = (ch[a], ch[b]);
             ch[a] = self.s.m.select(merge, swap, cb, ca);
             ch[b] = self.s.m.select(merge, swap, ca, cb);

@@ -156,6 +156,17 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
     }
 
     if threads <= 64 {
+        // Prefer paired wave64 lowering on low-VGPR single-wave64 shaders when
+        // opted in (`MACBOX_PAIRED_WAVES=1`), avoiding `air.wg.barrier` between
+        // console halves without causing AGX register spills.
+        if options.paired_waves {
+            let max_vgprs = paired_max_vgprs();
+            if (max_vgprs == 0 || input.native.vgprs <= max_vgprs)
+                && let Some(shader) = paired_exact(input, options, threads)
+            {
+                return Some(shader);
+            }
+        }
         if let Some(shader) = one_wave_exact(input, options, cs, threads) {
             return Some(shader);
         }
